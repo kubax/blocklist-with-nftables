@@ -27,7 +27,7 @@ my $cache_dir;
 my $log_file;
 my $white_list;
 my $black_list;
-my $version = '1.2.1';
+my $version = '1.2.8';
 
 ## binaries ##
 $ENV{PATH} = '/bin:/usr/bin:/usr/local/bin:/sbin:/usr/sbin:/usr/local/sbin';

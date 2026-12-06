@@ -2,7 +2,7 @@ blocklist-with-nftables
 ====================
 Use at your own risk :)
 
-Tested on Debian Bookworm.
+Tested on Debian Trixie.
 
 ## What it does ##
 This script automatically downloads blocklists from sources you can define in `blocklist.conf` (simple key=value format).
@@ -49,6 +49,14 @@ update fails. In that case the log contains only the feed reports and diagnostic
 
 Changes
 --------
+
+- `v1.2.8`: @pingou2712: Update documentation.
+- `v1.2.7`: @pingou2712: Log IPv4 and IPv6 totals, additions and removals for the firewall and for each feed. Report how many feeds were downloaded or reused from cache.
+- `v1.2.6`: @pingou2712: Use HTTPS for the default Blocklist.de feed. Existing installations can update the URL in their local `blocklist.conf`.
+- `v1.2.5`: @pingou2712: Match individual whitelist addresses by their numeric value so equivalent IPv6 spellings receive the same treatment.
+- `v1.2.4`: @pingou2712: Install the systemd service and timer. The service runs the installed script in NAT mode. Reinstallation preserves existing `blocklist.conf`, `whitelist`, and `blacklist` files.
+- `v1.2.3`: @pingou2712: Cache the last valid download for each URL so other feeds can still update during a provider outage.
+- `v1.2.2`: @pingou2712: Replace the managed tables in one nftables transaction. Keep the existing rules if validation fails or nftables rejects the update.
 - V1.2.1: move configuration values to external `blocklist.conf` and document external config usage
 
 > Upgrade note: if you are upgrading from an older release that used `config.pl`, migrate your configuration into `blocklist.conf` and place it either next to the script or in `/etc/blocklist/blocklist.conf`.
@@ -175,6 +183,15 @@ After installation, run:
 ```bash
 sudo systemctl daemon-reload
 sudo systemctl enable --now blocklist.timer
+```
+
+To see the next scheduled run, use `systemctl status blocklist.timer`. To inspect
+the most recent service run, use `systemctl status blocklist.service`. The service
+exits after each refresh, so `inactive (dead)` is normal between runs. The
+timestamped journal includes the result and the per-feed counts.
+
+```bash
+journalctl -u blocklist.service -n 50 -o short-iso --no-pager
 ```
 
 On upgrade, run `sudo systemctl daemon-reload` so systemd reads the updated units.
