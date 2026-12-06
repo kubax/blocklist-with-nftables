@@ -33,6 +33,7 @@ all: $(PKG) $(SIG)
 
 test:
 	perl -c blocklist.pl
+	sh tests/atomic-refresh.sh
 
 tag:
 	git tag v$(VERSION)

@@ -11,7 +11,12 @@ Then it will create nftables sets. One for IPv4 IPs and one for IPv6 IPs.
 
 It will then create nftables chains which log access attempts from blocked IPs to your syslog and DROP the request.
 
-Next time you run the script it rebuilds the managed nftables tables from the configured lists.
+Each refresh downloads all configured sources before changing the firewall. Every source must
+contain at least one valid IP address or CIDR, and at least one entry must remain after
+applying the whitelist. If a download fails, a list is empty or unusable, or nftables
+rejects the update, the current blocklist stays in effect and the script exits with an error.
+A successful refresh replaces the managed tables in a single nftables transaction, including
+when switching between input, NAT and bridge mode. Use `-c` to remove the blocklist explicitly.
 
 This can be overruled by a white and blacklist you can define in the corresponding whitelist and blacklist files.
 

@@ -61,8 +61,10 @@ sub init {
     usage(0) if $help;
     die "Options --bridge and --nat are mutually exclusive\n" if $bridge && $nat;
 
-    cleanup_all() if $cleanup;
-    exit 0 if $cleanup;
+    if ($cleanup) {
+        apply_ruleset(managed_table_deletions());
+        exit 0;
+    }
 
     $mode = "bridge" if $bridge;
     $mode = "nat"    if $nat;
@@ -168,8 +170,6 @@ EOF
 
 sub main {
     logging("Starting blocklist refresh");
-    logging("Removing Blocklist Tables");
-    cleanup_all();
 
     logging("Generating Whitelist Array");
     my @whitelist = read_list_file($white_list);
@@ -183,10 +183,11 @@ sub main {
     logging("Adding IPs to Blocklist");
     my ($ipv4, $ipv6) = collect_blocklist_entries(\@blocklist, \@blacklist, \@whitelist);
 
-    logging("Adding Blocklist to ruleset");
+    die "Refusing to replace the blocklist with an empty ruleset\n" unless @$ipv4 || @$ipv6;
+
+    logging("Replacing Blocklist Tables");
     apply_blocklist($ipv4, $ipv6);
 
-    logging("Starting Cleanup");
     logging(
         "We added $stats{added} (IPv4 = $stats{added_ipv4}, IPv6 = $stats{added_ipv6}), "
         . "removed $stats{removed}, skipped $stats{skipped} Rules"
@@ -225,6 +226,7 @@ sub download_blocklists {
         die "Can not download $url: $response->{status} $response->{reason}\n"
             unless $response->{success};
 
+        my $has_valid_entry = 0;
         for my $line (split /\R/, $response->{content}) {
             $line =~ s/^\s+|\s+$//g;
             next if $line eq '';
@@ -232,8 +234,10 @@ sub download_blocklists {
             $line =~ s/\s*[#;].*$//;       # strip inline comments (# or ;)
             $line =~ s/^\s+|\s+$//g;
             next if $line eq '';
+            $has_valid_entry ||= is_ipv4($line) || is_ipv6($line);
             push @entries, $line;
         }
+        die "No valid IP addresses or networks in $url\n" unless $has_valid_entry;
         logging("Downloaded blocklist from $url");
     }
 
@@ -584,6 +588,7 @@ sub is_ipv4 {
     my ($value) = @_;
     return 0 unless defined $value && length $value;
     if ($value =~ m{^([^/]+)/(\d+)$}) {
+        return 0 if $2 > 32;
         $value = $1;
     }
     return defined inet_pton(AF_INET, $value);
@@ -593,6 +598,7 @@ sub is_ipv6 {
     my ($value) = @_;
     return 0 unless defined $value && length $value;
     if ($value =~ m{^([^/]+)/(\d+)$}) {
+        return 0 if $2 > 128;
         $value = $1;
     }
     return defined inet_pton(AF_INET6, $value);
@@ -602,17 +608,18 @@ sub render_set {
     my ($name, $type, $entries) = @_;
     my $rules = "\tset $name {\n"
         . "\t\ttype $type\n"
-        . "\t\tflags interval\n"
-        . "\t\telements = {\n";
-
-    $rules .= join "", map { "\t\t\t$_,\n" } @$entries;
-    $rules .= "\t\t}\n\t}\n";
-    return $rules;
+        . "\t\tflags interval\n";
+    if (@$entries) {
+        $rules .= "\t\telements = {\n";
+        $rules .= join "", map { "\t\t\t$_,\n" } @$entries;
+        $rules .= "\t\t}\n";
+    }
+    return $rules . "\t}\n";
 }
 
 sub input_ruleset {
     my ($family, $set_name, $set_type, $field, $entries) = @_;
-    return "table $family $table {\n"
+    return "create table $family $table {\n"
         . render_set($set_name, $set_type, $entries)
         . "\tchain input {\n"
         . "\t\ttype filter hook input priority filter; policy accept;\n"
@@ -623,7 +630,7 @@ sub input_ruleset {
 
 sub bridge_or_nat_ruleset {
     my ($family, $prefix, $ipv4, $ipv6) = @_;
-    return "table $family $table {\n"
+    return "create table $family $table {\n"
         . render_set("ipv4", "ipv4_addr", $ipv4)
         . render_set("ipv6", "ipv6_addr", $ipv6)
         . "\tchain prerouting {\n"
@@ -637,73 +644,40 @@ sub bridge_or_nat_ruleset {
 sub apply_blocklist {
     my ($ipv4, $ipv6) = @_;
 
+    my $rules = managed_table_deletions();
     if ($mode eq "input") {
-        if (@$ipv4) {
-            apply_ruleset(input_ruleset("ip", "ipv4", "ipv4_addr", "ip saddr", $ipv4));
-            logging("Added Blocklist for IPv4 to ruleset");
-        }
-        if (@$ipv6) {
-            apply_ruleset(input_ruleset("ip6", "ipv6", "ipv6_addr", "ip6 saddr", $ipv6));
-            logging("Added Blocklist for IPv6 to ruleset");
-        }
-        return;
+        $rules .= input_ruleset("ip", "ipv4", "ipv4_addr", "ip saddr", $ipv4) if @$ipv4;
+        $rules .= input_ruleset("ip6", "ipv6", "ipv6_addr", "ip6 saddr", $ipv6) if @$ipv6;
+    } else {
+        my $family = $mode eq "bridge" ? "bridge" : "inet";
+        my $prefix = $mode eq "bridge" ? "Blocklist Bridge Dropped: " : "Blocklist Prerouting Dropped: ";
+        $rules .= bridge_or_nat_ruleset($family, $prefix, $ipv4, $ipv6);
     }
 
-    return unless @$ipv4 || @$ipv6;
+    # nft validates and commits this whole batch, including removal of the old tables.
+    apply_ruleset($rules);
+}
 
-    my $family = $mode eq "bridge" ? "bridge" : "inet";
-    my $prefix = $mode eq "bridge"
-        ? "Blocklist Bridge Dropped: "
-        : "Blocklist Prerouting Dropped: ";
-
-    apply_ruleset(bridge_or_nat_ruleset($family, $prefix, $ipv4, $ipv6));
-    logging("Added Bridge or NAT Blocklist for IPv4/IPv6 to ruleset");
+sub managed_table_deletions {
+    open my $tables, '-|', $nft, 'list', 'tables' or die "Cannot run $nft: $!";
+    my $rules = '';
+    while (my $line = <$tables>) {
+        if ($line =~ /^table (ip|ip6|inet|bridge) \Q$table\E$/) {
+            $rules .= "delete table $1 $table\n";
+        }
+    }
+    close $tables or die "Could not list nftables tables (status $?)\n";
+    return $rules;
 }
 
 sub apply_ruleset {
-    my ($ruleset) = @_;
-    my ($fh, $filename) = tempfile();
-    print {$fh} $ruleset;
-    close $fh or die "Could not close temp ruleset $filename: $!";
-    run_nft("-f", $filename);
-    unlink $filename or warn "Could not delete temp ruleset $filename: $!";
-}
+    my ($rules) = @_;
+    return unless length $rules;
 
-sub cleanup_all {
-    for my $family (qw(ip ip6 bridge inet)) {
-        next unless nft_table_exists($family);
-        run_nft("delete", "table", $family, $table);
-    }
-}
-
-sub nft_table_exists {
-    my ($family) = @_;
-    return run_command_quiet($nft, "list", "table", $family, $table);
-}
-
-sub run_nft {
-    my (@args) = @_;
-    system($nft, @args) == 0
-        or die "nft @args failed with exit code " . ($? >> 8) . "\n";
-}
-
-sub run_command_quiet {
-    my (@command) = @_;
-
-    my $pid = fork();
-    die "Could not fork for @command: $!" unless defined $pid;
-
-    if ($pid == 0) {
-        open STDOUT, '>', File::Spec->devnull
-            or die "Could not redirect STDOUT to null device: $!";
-        open STDERR, '>', File::Spec->devnull
-            or die "Could not redirect STDERR to null device: $!";
-        exec @command;
-        exit 127;
-    }
-
-    waitpid $pid, 0;
-    return $? == 0;
+    my ($fh, $filename) = tempfile(UNLINK => 1);
+    print {$fh} $rules or die "Could not write $filename: $!";
+    close $fh or die "Could not close $filename: $!";
+    system($nft, '-f', $filename) == 0 or die "Could not apply nftables ruleset (status $?)\n";
 }
 
 sub logging {
