@@ -311,6 +311,7 @@ sub collect_blocklist_entries {
         }
     }
 
+    my %whitelisted_ips = map { pack_ip($_) => 1 } (@wl4_singles, @wl6_singles);
     my @wl4_cidr_structs = map { my ($s,$e)=cidr_to_range($_); { start => $s, end => $e } } @wl4_cidrs;
     my @wl6_cidr_structs = map { my ($s,$e)=cidr_to_range($_); { start => $s, end => $e } } @wl6_cidrs;
 
@@ -322,21 +323,20 @@ sub collect_blocklist_entries {
         $line =~ s/^\s+|\s+$//g;
         next if $line eq '';
 
-        # skip exact whitelist matches quickly
-        if (grep { $_ eq $line } @wl4_singles, @wl6_singles) {
+        # Compare address bytes so equivalent IPv6 spellings match.
+        my $packed = pack_ip($line);
+        if (defined $packed && exists $whitelisted_ips{$packed}) {
             $stats{skipped}++;
             next;
         }
 
         if (is_ipv4($line)) {
-            my $packed = pack_ip($line);
             if (ip_in_any_ranges($packed, @wl4_cidr_structs)) {
                 $stats{skipped}++;
                 next;
             }
             push @raw4, $line;
         } elsif (is_ipv6($line)) {
-            my $packed = pack_ip($line);
             if (ip_in_any_ranges($packed, @wl6_cidr_structs)) {
                 $stats{skipped}++;
                 next;

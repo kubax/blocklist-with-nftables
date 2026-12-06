@@ -171,6 +171,14 @@ nft get element ip6 blocklist ipv6 '{ 2001:db8::4 }' >/dev/null
 if nft list table ip blocklist >/dev/null 2>&1; then exit 1; fi
 if nft list table bridge blocklist >/dev/null 2>&1; then exit 1; fi
 
+# Equivalent IPv6 spellings must match for both a feed and the local blacklist.
+echo '2001:0DB8:0000:0000:0000:0000:0000:0006' >"$tmp/blacklist"
+printf '%s\n' '2001:0DB8:0000:0000:0000:0000:0000:0004' '2001:db8::6' >"$tmp/whitelist"
+refresh
+expect_absent ip6 ipv6 2001:db8::4
+expect_absent ip6 ipv6 2001:db8::6
+has_element ip6 ipv6 2001:db8::5
+
 refresh -c
 test "$(nft list tables)" = "table inet unrelated"
 echo "PASS per-feed cache and atomic refresh (input, NAT, bridge, failed updates and explicit cleanup)"
