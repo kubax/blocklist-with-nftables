@@ -10,6 +10,7 @@ use File::Path qw(make_path);
 use File::Temp qw(tempfile);
 use Getopt::Long qw(GetOptions);
 use HTTP::Tiny;
+use JSON::PP ();
 use POSIX qw(strftime);
 use Socket qw(AF_INET AF_INET6 inet_pton inet_ntop);
 use Math::BigInt;
@@ -35,13 +36,7 @@ my $nft = $ENV{NFT} // "nft";
 my $table = "blocklist";
 my $mode  = "input";
 
-my %stats = (
-    added      => 0,
-    removed    => 0,
-    skipped    => 0,
-    added_ipv4 => 0,
-    added_ipv6 => 0,
-);
+my $skipped = 0;
 
 open my $self, '<', $0 or die "Couldn't open self: $!";
 flock $self, LOCK_EX | LOCK_NB or die "This script is already running\n";
@@ -65,7 +60,7 @@ sub init {
     die "Options --bridge and --nat are mutually exclusive\n" if $bridge && $nat;
 
     if ($cleanup) {
-        apply_ruleset(managed_table_deletions());
+        apply_ruleset(managed_table_deletions(managed_table_families()));
         exit 0;
     }
 
@@ -174,6 +169,16 @@ EOF
 }
 
 sub main {
+    # Keep only the formatted feed counts until the firewall outcome is known.
+    my @feed_report;
+    my $ok = eval { refresh(\@feed_report); 1 };
+    my $error = $@;
+    logging($_) for @feed_report;
+    die $error unless $ok;
+}
+
+sub refresh {
+    my ($feed_report) = @_;
     logging("Starting blocklist refresh");
 
     logging("Generating Whitelist Array");
@@ -183,22 +188,40 @@ sub main {
     my @blacklist = read_list_file($black_list);
 
     logging("Generating Blocklist Array");
-    my @blocklist = download_blocklists(@list_url);
+    my @blocklist = download_blocklists($feed_report, @list_url);
 
     logging("Adding IPs to Blocklist");
     my ($ipv4, $ipv6) = collect_blocklist_entries(\@blocklist, \@blacklist, \@whitelist);
 
     die "Refusing to replace the blocklist with an empty ruleset\n" unless @$ipv4 || @$ipv6;
 
-    logging("Replacing Blocklist Tables");
-    apply_blocklist($ipv4, $ipv6);
+    logging("Replacing Blocklist Tables (skipped=$skipped)");
+    my @old_families = managed_table_families();
+    my $before = read_blocklist_sets(\@old_families);
+    apply_blocklist($ipv4, $ipv6, @old_families);
+    my $after = read_blocklist_sets();
 
-    logging(
-        "We added $stats{added} (IPv4 = $stats{added_ipv4}, IPv6 = $stats{added_ipv6}), "
-        . "removed $stats{removed}, skipped $stats{skipped} Rules"
-    );
+    logging('Global');
+    logging($_) for entry_counts($before, $after);
+}
 
-    exit 0;
+sub entry_counts {
+    my ($before, $after) = @_;
+    my @lines;
+    for my $label (qw(IPv4 IPv6)) {
+        my $set = lc $label;
+        my ($loaded, $added, $removed) = ('unknown') x 3;
+        $loaded = keys %{ $after->{$set} } if $after;
+        if ($before && $after) {
+            my $old = $before->{$set};
+            my $new = $after->{$set};
+            my $common = $old == $new ? $loaded : grep { exists $old->{$_} } keys %$new;
+            $added = $loaded - $common;
+            $removed = keys(%$old) - $common;
+        }
+        push @lines, "  $label: loaded=$loaded added=$added removed=$removed";
+    }
+    return @lines;
 }
 
 sub read_list_file {
@@ -222,55 +245,76 @@ sub read_list_file {
 }
 
 sub download_blocklists {
-    my (@urls) = @_;
+    my ($feed_report, @urls) = @_;
     my $http = HTTP::Tiny->new(timeout => 60);
     make_path($cache_dir, { mode => 0700 });
     my (@entries, @missing);
+    my ($downloaded_feeds, $cached_feeds) = (0, 0);
 
     for my $url (uniq(@urls)) {
         my $path = File::Spec->catfile($cache_dir, sha256_hex($url) . '.list');
         my $response = $http->get($url);
+        my ($content, $mtime) = read_feed_cache($path);
+        my $cached = parse_feed($content);
         my $reason = "HTTP $response->{status} $response->{reason}";
         if ($response->{status} == 200) {
-            my @fresh = parse_feed($response->{content});
-            if (@fresh) {
+            my $fresh = defined($content) && $content eq $response->{content}
+                ? $cached : parse_feed($response->{content});
+            if ($fresh) {
+                my $state = $cached ? 'downloaded' : 'baseline';
+                my @counts = entry_counts($cached && $cached->{sets}, $fresh->{sets});
                 write_feed_cache($path, $response->{content});
-                push @entries, @fresh;
+                push @entries, @{ $fresh->{entries} };
+                push @$feed_report, "$url [$state]", @counts;
+                $downloaded_feeds++;
                 logging("Downloaded blocklist from $url");
                 next;
             }
             $reason = 'no valid IP addresses or networks';
         }
 
-        my ($content, $mtime) = read_feed_cache($path);
-        my @cached = defined $content ? parse_feed($content) : ();
-        if (@cached) {
+        if ($cached) {
             my $date = strftime('%Y-%m-%d %H:%M:%S UTC', gmtime($mtime));
             logging("Warning: $url ($reason); using cached feed from $date");
-            push @entries, @cached;
+            push @entries, @{ $cached->{entries} };
+            push @$feed_report, "$url [cached]", entry_counts($cached->{sets}, $cached->{sets});
+            $cached_feeds++;
         } else {
             logging("Error: $url ($reason); no usable cached feed");
             push @missing, $url;
         }
     }
 
+    logging("Feeds: downloaded=$downloaded_feeds cached=$cached_feeds");
     die "Cannot refresh without a usable feed for: @missing\n" if @missing;
     return @entries;
 }
 
 sub parse_feed {
     my ($content) = @_;
+    return unless defined $content;
     my @entries;
-    my $has_valid_entry = 0;
+    my %sets = (ipv4 => {}, ipv6 => {});
     for my $line (split /\R/, $content) {
         $line =~ s/\s*[#;].*$//;
         $line =~ s/^\s+|\s+$//g;
         next if $line eq '';
-        $has_valid_entry ||= is_ipv4($line) || is_ipv6($line);
         push @entries, $line;
+
+        # Key each published entry by its boundaries, independently of local policy.
+        my ($start, $end);
+        if (index($line, '/') >= 0) {
+            ($start, $end) = cidr_to_range($line);
+        } else {
+            $start = pack_ip($line);
+            $end = $start;
+        }
+        next unless defined $start;
+        my $family = length($start) == 4 ? 'ipv4' : 'ipv6';
+        $sets{$family}{$start . $end} = 1;
     }
-    return unless $has_valid_entry;
-    return @entries;
+    return unless keys %{ $sets{ipv4} } || keys %{ $sets{ipv6} };
+    return { entries => \@entries, sets => \%sets };
 }
 
 sub write_feed_cache {
@@ -326,24 +370,24 @@ sub collect_blocklist_entries {
         # Compare address bytes so equivalent IPv6 spellings match.
         my $packed = pack_ip($line);
         if (defined $packed && exists $whitelisted_ips{$packed}) {
-            $stats{skipped}++;
+            $skipped++;
             next;
         }
 
         if (is_ipv4($line)) {
             if (ip_in_any_ranges($packed, @wl4_cidr_structs)) {
-                $stats{skipped}++;
+                $skipped++;
                 next;
             }
             push @raw4, $line;
         } elsif (is_ipv6($line)) {
             if (ip_in_any_ranges($packed, @wl6_cidr_structs)) {
-                $stats{skipped}++;
+                $skipped++;
                 next;
             }
             push @raw6, $line;
         } else {
-            $stats{skipped}++;
+            $skipped++;
         }
     }
 
@@ -352,10 +396,6 @@ sub collect_blocklist_entries {
     # block whitelist single IPs.
     my @ipv4 = normalize_entries(\@raw4, \@wl4_singles, \@wl4_cidrs, 4);
     my @ipv6 = normalize_entries(\@raw6, \@wl6_singles, \@wl6_cidrs, 6);
-
-    $stats{added_ipv4} = scalar @ipv4;
-    $stats{added_ipv6} = scalar @ipv6;
-    $stats{added} = $stats{added_ipv4} + $stats{added_ipv6};
 
     return (\@ipv4, \@ipv6);
 }
@@ -473,6 +513,7 @@ sub cidr_to_range {
     my $p = pack_ip($ip);
     return unless defined $p;
     my $len = length $p;    # 4 or 16
+    return if $prefix > $len * 8;
 
     # build mask bytes
     my @mask;
@@ -693,9 +734,9 @@ sub bridge_or_nat_ruleset {
 }
 
 sub apply_blocklist {
-    my ($ipv4, $ipv6) = @_;
+    my ($ipv4, $ipv6, @old_families) = @_;
 
-    my $rules = managed_table_deletions();
+    my $rules = managed_table_deletions(@old_families);
     if ($mode eq "input") {
         $rules .= input_ruleset("ip", "ipv4", "ipv4_addr", "ip saddr", $ipv4) if @$ipv4;
         $rules .= input_ruleset("ip6", "ipv6", "ipv6_addr", "ip6 saddr", $ipv6) if @$ipv6;
@@ -709,16 +750,52 @@ sub apply_blocklist {
     apply_ruleset($rules);
 }
 
-sub managed_table_deletions {
+sub managed_table_families {
     open my $tables, '-|', $nft, 'list', 'tables' or die "Cannot run $nft: $!";
-    my $rules = '';
+    my @families;
     while (my $line = <$tables>) {
-        if ($line =~ /^table (ip|ip6|inet|bridge) \Q$table\E$/) {
-            $rules .= "delete table $1 $table\n";
-        }
+        push @families, $1 if $line =~ /^table (ip|ip6|inet|bridge) \Q$table\E$/;
     }
     close $tables or die "Could not list nftables tables (status $?)\n";
-    return $rules;
+    return @families;
+}
+
+sub managed_table_deletions {
+    return join '', map { "delete table $_ $table\n" } @_;
+}
+
+sub read_blocklist_sets {
+    my ($families) = @_;
+    my %sets = (ipv4 => {}, ipv6 => {});
+    my $json = JSON::PP->new->utf8->canonical;
+    my $ok = eval {
+        $families //= [managed_table_families()];
+        for my $family (@$families) {
+            open my $fh, '-|', $nft, '-j', '-n', 'list', 'table', $family, $table
+                or die "Cannot run $nft: $!";
+            my $output = do { local $/; <$fh> };
+            close $fh or die "Could not read $family $table (status $?)\n";
+            my $objects = $json->decode($output)->{nftables};
+            die "Invalid nftables output for $family $table\n" unless ref($objects) eq 'ARRAY';
+            for my $object (@$objects) {
+                my $set = $object->{set} or next;
+                my $entries = $sets{$set->{name}} or next;
+                for my $entry (@{ $set->{elem} // [] }) {
+                    # Compare the value only. Prefixes and ranges are JSON objects.
+                    $entry = $entry->{elem}{val} if ref($entry) eq 'HASH' && exists $entry->{elem};
+                    my $key = ref($entry) ? $json->encode($entry) : $entry;
+                    $entries->{$key} = 1;
+                }
+            }
+        }
+        1;
+    };
+    unless ($ok) {
+        chomp(my $reason = $@);
+        logging("Warning: blocklist counts unavailable: $reason");
+        return;
+    }
+    return \%sets;
 }
 
 sub apply_ruleset {

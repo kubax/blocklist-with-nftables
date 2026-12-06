@@ -29,6 +29,24 @@ If the resulting list is empty or nftables rejects it, the existing rules stay i
 A successful refresh replaces the managed tables in a single nftables transaction, including
 when switching between input, NAT and bridge mode. Use `-c` to remove the managed tables.
 
+The log counts downloaded feeds and cache fallbacks. After a successful refresh, the
+`Global` section compares the managed nftables sets before and after the update.
+Each distinct address, prefix or range counts as one entry. An unreadable snapshot
+produces a warning and `unknown` for the affected counts.
+
+Each usable URL also has its own IPv4 and IPv6 totals and changes. These count the
+distinct addresses and networks published by that feed, before local filtering.
+A shared entry counts once in each feed that publishes it. The status shows how to
+interpret its changes:
+
+- `[downloaded]` compares the download with the last valid cache for that URL.
+- `[cached]` uses the last valid copy, so both change counts are zero.
+- `[baseline]` marks a valid download with no usable previous copy. The total is
+  known and both change counts are `unknown`. It counts as a downloaded feed.
+
+Feed reports describe successful downloads or cache reuse even when a firewall
+update fails. In that case the log contains only the feed reports and diagnostics.
+
 Changes
 --------
 - V1.2.1: move configuration values to external `blocklist.conf` and document external config usage

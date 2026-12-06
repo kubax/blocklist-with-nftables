@@ -27,9 +27,11 @@ perl -MIO::Socket::INET -e '
     die "Local HTTP fixture failed to start\n";
 '
 
+first_url=http://127.0.0.1:8000/first
+second_url=http://127.0.0.1:8000/second
 cat > "$BLOCKLIST_CONFIG" <<EOF
-list_url=http://127.0.0.1:8000/first
-list_url=http://127.0.0.1:8000/second
+list_url=$first_url
+list_url=$second_url
 cache_dir=$tmp/feeds
 log_file=$tmp/blocklist.log
 white_list=$tmp/whitelist
@@ -48,6 +50,17 @@ expect_unchanged() {
     fi
     nft -s list ruleset >"$tmp/after"
     cmp "$tmp/before" "$tmp/after"
+    if grep -Fxq 'Global' "$tmp/run.log"; then exit 1; fi
+}
+
+expect_counts() {
+    awk -v heading="$1" -v v4="  IPv4: loaded=$2 added=$3 removed=$4" \
+        -v v6="  IPv6: loaded=$5 added=$6 removed=$7" '
+        $0 == heading {
+            if (getline && $0 == v4 && getline && $0 == v6) found = 1
+        }
+        END { exit !found }
+    ' "$tmp/run.log" || { cat "$tmp/run.log" >&2; return 1; }
 }
 
 has_element() {
@@ -61,10 +74,14 @@ expect_absent() {
 }
 
 nft add table inet unrelated
+nft 'add set inet unrelated ipv4 { type ipv4_addr; }'
+nft 'add element inet unrelated ipv4 { 203.0.113.1 }'
 # First source has never been fetched. The second can still populate its cache.
 printf '%s\n' '2001:db8::1' '2001:db8::8' >"$tmp/second"
 expect_unchanged
 grep -Eq '/first \(HTTP 404 [^)]*\); no usable cached feed' "$tmp/run.log"
+grep -Fxq 'Feeds: downloaded=1 cached=0' "$tmp/run.log"
+expect_counts "$second_url [baseline]" 0 unknown unknown  2 unknown unknown
 set -- "$tmp/feeds/"*.list
 test "$#" -eq 1
 second_cache=$1
@@ -77,6 +94,11 @@ has_element ip ipv4 192.0.2.1
 has_element ip6 ipv6 2001:db8::8
 grep -Eq '/second \(HTTP 404 [^)]*\); using cached feed from 2020-01-01 12:00:00 UTC' "$tmp/run.log"
 
+expect_counts Global 1 1 0  2 2 0
+expect_counts "$first_url [baseline]" 1 unknown unknown  1 unknown unknown
+expect_counts "$second_url [cached]" 0 0 0  2 0 0
+grep -Fxq 'Feeds: downloaded=1 cached=1' "$tmp/run.log"
+
 # A healthy feed adds and withdraws entries while the other one is still down.
 # Their shared IPv6 address must remain present through the cached feed alone.
 echo 192.0.2.2 >"$tmp/first"
@@ -88,10 +110,14 @@ has_element ip ipv4 192.0.2.3
 has_element ip6 ipv6 2001:db8::1
 expect_absent ip ipv4 192.0.2.1
 expect_absent ip6 ipv6 2001:db8::8
+expect_counts Global 2 2 1  1 0 1
+expect_counts "$first_url [downloaded]" 1 1 1  0 0 1
+expect_counts "$second_url [cached]" 0 0 0  2 0 0
 
 # Unusable HTTP 200 responses must not replace the last valid download.
 : >"$tmp/second"
 refresh
+expect_counts Global 2 0 0  1 0 0
 has_element ip6 ipv6 2001:db8::1
 printf '%s\n' '# no usable entries' 'invalid' '192.0.2.1/33' '2001:db8::1/129' >"$tmp/second"
 refresh
@@ -104,6 +130,7 @@ mv "$tmp/first" "$tmp/first.saved"
 refresh
 has_element ip ipv4 192.0.2.2
 has_element ip6 ipv6 2001:db8::8
+grep -Fxq 'Feeds: downloaded=0 cached=2' "$tmp/run.log"
 mv "$tmp/first.saved" "$tmp/first"
 
 # Even a truncated cache with one valid IP left must be rejected.
@@ -114,6 +141,7 @@ grep -Fq 'second (no valid IP addresses or networks); no usable cached feed' "$t
 # Recovery replaces the old copy. The next outage must use the recovered version.
 echo 2001:db8::2 >"$tmp/second"
 refresh
+expect_counts "$second_url [baseline]" 0 unknown unknown  1 unknown unknown
 rm "$tmp/second"
 refresh
 has_element ip6 ipv6 2001:db8::2
@@ -147,6 +175,7 @@ WRAPPER
 chmod +x "$tmp/reject-batch"
 NFT="$tmp/reject-batch" expect_unchanged
 grep -q missing_chain "$tmp/run.log"
+expect_counts "$first_url [downloaded]" 1 0 0  0 0 0
 refresh
 nft get element ip blocklist ipv4 '{ 192.0.2.2 }' >/dev/null
 nft get element ip6 blocklist ipv6 '{ 2001:db8::2 }' >/dev/null
@@ -160,6 +189,7 @@ nft list set inet blocklist ipv6 >/dev/null
 if nft list table ip blocklist >/dev/null 2>&1; then exit 1; fi
 if nft list table ip6 blocklist >/dev/null 2>&1; then exit 1; fi
 refresh -b
+expect_counts Global 3 0 0  0 0 0
 nft get element bridge blocklist ipv4 '{ 192.0.2.4 }' >/dev/null
 if nft list table inet blocklist >/dev/null 2>&1; then exit 1; fi
 
@@ -178,6 +208,53 @@ refresh
 expect_absent ip6 ipv6 2001:db8::4
 expect_absent ip6 ipv6 2001:db8::6
 has_element ip6 ipv6 2001:db8::5
+
+# Replacing one prefix per family keeps both totals constant.
+echo '198.51.100.0/28' >"$tmp/first"
+echo '2001:db8:1::/120' >"$tmp/second"
+: >"$tmp/blacklist"
+refresh
+expect_counts Global 1 1 0  1 1 1
+echo '198.51.100.16/28' >"$tmp/first"
+echo '2001:db8:2::/120' >"$tmp/second"
+refresh
+expect_counts Global 1 1 1  1 1 1
+expect_counts "$first_url [downloaded]" 1 1 1  0 0 0
+expect_counts "$second_url [downloaded]" 0 0 0  1 1 1
+grep -Fq 'Feeds: downloaded=2 cached=0' "$tmp/blocklist.log"
+
+# Read the actual firewall, including changes made between runs.
+nft 'add element ip blocklist ipv4 { 192.0.2.99 }'
+echo '2001:0DB8:0002::/120' >"$tmp/second"
+refresh
+expect_counts Global 1 0 1  1 0 0
+expect_counts "$second_url [downloaded]" 0 0 0  1 0 0
+
+# A failed pre-update read leaves the delta unknown while the refresh still succeeds.
+cat >"$tmp/fail-first-read" <<'WRAPPER'
+#!/bin/sh
+if [ "$1" = -j ] && [ ! -e "$0.seen" ]; then
+    touch "$0.seen"
+    exit 1
+fi
+exec nft "$@"
+WRAPPER
+chmod +x "$tmp/fail-first-read"
+echo '192.0.2.7' >"$tmp/first"
+NFT="$tmp/fail-first-read" refresh
+expect_counts Global 1 unknown unknown  1 unknown unknown
+grep -Fq 'Warning: blocklist counts unavailable' "$tmp/run.log"
+has_element ip ipv4 192.0.2.7
+
+# One source withdraws a shared IP. The other source keeps the global entry.
+printf '%s\n' '192.0.2.10' '192.0.2.11' '2001:DB8::7' >"$tmp/first"
+echo '192.0.2.10' >"$tmp/second"
+refresh
+printf '%s\n' '192.0.2.11' '192.0.2.11/32' 'invalid' '2001:db8::7/128' >"$tmp/first"
+refresh
+expect_counts Global 2 0 0  1 0 0
+expect_counts "$first_url [downloaded]" 1 0 1  1 0 0
+expect_counts "$second_url [downloaded]" 1 0 0  0 0 0
 
 refresh -c
 test "$(nft list tables)" = "table inet unrelated"
