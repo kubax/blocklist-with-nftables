@@ -43,6 +43,12 @@ export NFT=$(command -v nft)
 refresh() {
     perl ./blocklist.pl "$@" >"$tmp/run.log" 2>&1 || { cat "$tmp/run.log" >&2; return 1; }
 }
+expect_feed_outage() {
+    status=0
+    perl ./blocklist.pl "$@" >"$tmp/run.log" 2>&1 || status=$?
+    test "$status" -eq 1
+    grep -Fxq 'Error: no usable feeds; applied only the local blacklist and whitelist' "$tmp/run.log"
+}
 expect_unchanged() {
     nft -s list ruleset >"$tmp/before"
     if perl ./blocklist.pl "$@" >"$tmp/run.log" 2>&1; then
@@ -77,25 +83,62 @@ expect_absent() {
 nft add table inet unrelated
 nft 'add set inet unrelated ipv4 { type ipv4_addr; }'
 nft 'add element inet unrelated ipv4 { 203.0.113.1 }'
-# First source has never been fetched. The second can still populate its cache.
+# Start without any caches and apply both local lists.
+printf '%s\n' '192.0.2.40' '192.0.2.41' >"$tmp/blacklist"
+echo '192.0.2.41' >"$tmp/whitelist"
+expect_feed_outage
+expect_counts Global 1 1 0  0 0 0
+has_element ip ipv4 192.0.2.40
+expect_absent ip ipv4 192.0.2.41
+grep -Fxq 'Feeds: downloaded=0 cached=0 missing=2' "$tmp/run.log"
+grep -Fq 'Error: no usable feeds' "$tmp/run.log"
+grep -Fq 'Error: no usable feeds' "$tmp/blocklist.log"
+
+# A cache directory that cannot be opened must also allow a local-only update.
+sed 's|^cache_dir=.*|cache_dir=/dev/null/feeds|' "$BLOCKLIST_CONFIG" >"$tmp/inaccessible.conf"
+: >"$tmp/blacklist"
+: >"$tmp/whitelist"
+BLOCKLIST_CONFIG="$tmp/inaccessible.conf" expect_feed_outage
+expect_counts Global 0 0 1  0 0 0
+nft get element inet unrelated ipv4 '{ 203.0.113.1 }' >/dev/null
+
+# One valid feed is enough even if another has never been fetched.
 printf '%s\n' '2001:db8::1' '2001:db8::8' >"$tmp/second"
-expect_unchanged
-grep -Eq '/first \(HTTP 404 [^)]*\); no usable cached feed' "$tmp/run.log"
-grep -Fxq 'Feeds: downloaded=1 cached=0' "$tmp/run.log"
+refresh
+has_element ip6 ipv6 2001:db8::8
+grep -Eq 'Warning: .*/first \(HTTP 404 [^)]*\); no usable cached feed, skipping' "$tmp/blocklist.log"
+grep -Fxq 'Feeds: downloaded=1 cached=0 missing=1' "$tmp/run.log"
 expect_counts "$second_url [baseline]" 0 unknown unknown  2 unknown unknown
 set -- "$tmp/feeds/"*.list
 test "$#" -eq 1
 second_cache=$1
 test -s "$second_cache"
+
+# With the only cached feed corrupted, drop its old entries unless blocked locally.
+mv "$tmp/second" "$tmp/second.saved"
+sed -i '$d' "$second_cache"
+printf '%s\n' '2001:db8::1' '2001:db8::9' >"$tmp/blacklist"
+echo '2001:db8::9' >"$tmp/whitelist"
+expect_feed_outage
+expect_counts Global 0 0 0  1 0 1
+has_element ip6 ipv6 2001:db8::1
+expect_absent ip6 ipv6 2001:db8::8
+mv "$tmp/second.saved" "$tmp/second"
+: >"$tmp/blacklist"
+: >"$tmp/whitelist"
+refresh
 touch -t 202001011200.00 "$second_cache"
 rm "$tmp/second"
+refresh
+grep -Fxq 'Feeds: downloaded=0 cached=1 missing=1' "$tmp/run.log"
+has_element ip6 ipv6 2001:db8::8
 printf '%s\n' '192.0.2.1' '2001:db8::1' >"$tmp/first"
 refresh
 has_element ip ipv4 192.0.2.1
 has_element ip6 ipv6 2001:db8::8
 grep -Eq '/second \(HTTP 404 [^)]*\); using cached feed from 2020-01-01 12:00:00 UTC' "$tmp/run.log"
 
-expect_counts Global 1 1 0  2 2 0
+expect_counts Global 1 1 0  2 0 0
 expect_counts "$first_url [baseline]" 1 unknown unknown  1 unknown unknown
 expect_counts "$second_url [cached]" 0 0 0  2 0 0
 grep -Fxq 'Feeds: downloaded=1 cached=1' "$tmp/run.log"
@@ -136,7 +179,9 @@ mv "$tmp/first.saved" "$tmp/first"
 
 # Even a truncated cache with one valid IP left must be rejected.
 sed -i '$d' "$second_cache"
-expect_unchanged
+refresh
+expect_absent ip6 ipv6 2001:db8::8
+has_element ip ipv4 192.0.2.2
 grep -Fq 'second (no valid IP addresses or networks); no usable cached feed' "$tmp/run.log"
 
 # Recovery replaces the old copy. The next outage must use the recovered version.
@@ -152,7 +197,8 @@ echo 2001:db8::2 >"$tmp/second"
 # A replacement URL cannot inherit another URL's cache. Removed feeds are ignored.
 cp "$BLOCKLIST_CONFIG" "$tmp/original.conf"
 sed -i 's|:8000/second|:8000/replacement|' "$BLOCKLIST_CONFIG"
-expect_unchanged
+refresh
+expect_absent ip6 ipv6 2001:db8::2
 grep -Eq '/replacement \(HTTP 404 [^)]*\); no usable cached feed' "$tmp/run.log"
 sed -i '/:8000\/replacement/d' "$BLOCKLIST_CONFIG"
 refresh
@@ -291,17 +337,61 @@ refresh
 expect_counts "$second_url [downloaded]" 1 0 0  1 0 0
 test "$(stat -c %Y "$second_cache")" -gt "$mtime"
 
-# Even when all caches expire, apply local entries and preserve unrelated rules.
+# On total expiry, apply the local lists and still report the outage to systemd.
+printf '%s\n' '192.0.2.90' '192.0.2.11' '2001:db8::8' >"$tmp/blacklist"
+echo '2001:db8::8' >"$tmp/whitelist"
+echo "list_url=http://127.0.0.1:8000/missing" >>"$BLOCKLIST_CONFIG"
 touch -d '49 hours ago' "$tmp/feeds/"*.list
 rm "$tmp/first" "$tmp/second"
-refresh
-grep -Fxq 'Feeds: downloaded=0 cached=0 expired=2' "$tmp/run.log"
-expect_counts Global 1 0 2  0 0 1
+expect_feed_outage
+grep -Fxq 'Feeds: downloaded=0 cached=0 expired=2 missing=1' "$tmp/run.log"
+expect_counts Global 2 0 1  0 0 1
 has_element ip ipv4 192.0.2.90
+has_element ip ipv4 192.0.2.11
+expect_absent ip ipv4 192.0.2.10
+expect_absent ip6 ipv6 2001:db8::8
+sed -i '/:8000\/missing/d' "$BLOCKLIST_CONFIG"
 : >"$tmp/blacklist"
-refresh
-expect_counts Global 0 0 1  0 0 0
+expect_feed_outage
+grep -Fxq 'Feeds: downloaded=0 cached=0 expired=2' "$tmp/run.log"
+expect_counts Global 0 0 2  0 0 0
 test "$(nft list tables)" = "table inet unrelated"
+nft get element inet unrelated ipv4 '{ 203.0.113.1 }' >/dev/null
+
+# Empty local lists must also withdraw a loaded feed in NAT and bridge mode.
+for mode in -n -b; do
+    echo '2001:db8::55' >"$tmp/second"
+    refresh "$mode"
+    rm "$tmp/second"
+    touch -d '49 hours ago' "$second_cache"
+    expect_feed_outage "$mode"
+    expect_counts Global 0 0 0  0 0 1
+    nft get element inet unrelated ipv4 '{ 203.0.113.1 }' >/dev/null
+done
+
+# Four of five feeds supply data after a total outage. One more URL also works.
+echo '192.0.2.90' >"$tmp/blacklist"
+cp "$BLOCKLIST_CONFIG" "$tmp/two.conf"
+for n in 1 2 3 4; do
+    echo "192.0.2.$n" >"$tmp/feed$n"
+    echo "list_url=http://127.0.0.1:8000/feed$n" >>"$BLOCKLIST_CONFIG"
+done
+sed -i -e '/:8000\/first$/d' -e 's|:8000/second$|:8000/missing|' "$BLOCKLIST_CONFIG"
+refresh
+grep -Fxq 'Feeds: downloaded=4 cached=0 missing=1' "$tmp/run.log"
+expect_counts Global 5 5 0  0 0 0
+echo "list_url=$second_url" >>"$BLOCKLIST_CONFIG"
+refresh
+grep -Fxq 'Feeds: downloaded=4 cached=0 expired=1 missing=1' "$tmp/run.log"
+expect_counts Global 5 0 0  0 0 0
+
+# Excluding a source can leave only whitelisted entries in the usable feed.
+sed 's|:8000/second$|:8000/missing|' "$tmp/two.conf" >"$BLOCKLIST_CONFIG"
+: >"$tmp/blacklist"
+echo '192.0.2.7' >"$tmp/first"
+echo '192.0.2.7' >"$tmp/whitelist"
+refresh
+expect_counts Global 0 0 5  0 0 0
 
 refresh -c
 test "$(nft list tables)" = "table inet unrelated"

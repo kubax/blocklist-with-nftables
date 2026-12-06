@@ -11,8 +11,9 @@ Then it will create nftables sets. One for IPv4 IPs and one for IPv6 IPs.
 
 It will then create nftables chains which log access attempts from blocked IPs to your syslog and DROP the request.
 
-Each refresh downloads every configured URL. A complete HTTP 200 response with at least
-one valid IPv4 or IPv6 address or CIDR replaces that URL's cached copy. On a download
+Configure one or more sources with one `list_url` line per URL. Each refresh tries
+every distinct URL. A complete HTTP 200 response with at least one valid IPv4 or
+IPv6 address or CIDR replaces that URL's cached copy. On a download
 error or an empty or unusable list, the script can reuse the cached copy and logs its
 last valid download time in UTC.
 
@@ -24,24 +25,29 @@ is identical. Reading the cache during an outage preserves that timestamp.
 At the first refresh at or beyond the age limit, an unavailable feed is excluded.
 Its file stays on disk for comparison when downloads resume. Entries shared with
 another active source or the local blacklist remain subject to the usual whitelist.
-If all feeds expire, the script applies just the local lists and logs a warning.
 Removing a URL from the configuration drops its contribution on the next successful refresh.
 
 The optional `cache_dir` setting defaults to `/var/lib/blocklist/feeds`. Each
 filename is the SHA-256 of the exact URL followed by `.list`. The script checks
-the content checksum before reuse. A failed download with a missing or invalid
-cache still aborts the firewall update, even if other feeds have expired. Valid
-downloads from other sources are saved for the next run.
+the content checksum before reuse. When a download fails and its cache is missing,
+invalid or expired, the script logs the URL and the reason and skips that source.
+A single valid download or usable cached feed is enough to continue. If every
+source is unusable, the script applies the local blacklist with the whitelist
+exceptions. This removes addresses blocked solely by a feed. If the local lists
+leave no addresses to block, the managed blocklist becomes empty. After applying
+the update, the script reports the outage and exits with status 1.
 
 The script combines the selected feeds with the current local blacklist and whitelist.
 If the resulting list is empty, the existing rules stay in effect except when an
-expired feed was excluded. In that case the blocklist can become empty, allowing
+unavailable feed was excluded. In that case the blocklist can become empty, allowing
 stale entries to be withdrawn. A rejected nftables transaction preserves the existing rules.
 A successful refresh replaces the managed tables in a single nftables transaction, including
 when switching between input, NAT and bridge mode. Use `-c` to remove the managed tables.
 
-The log counts downloaded feeds and cache fallbacks. After a successful refresh, the
-`Global` section compares the managed nftables sets before and after the update.
+The log counts downloads and cache fallbacks. It reports expired caches as `expired`
+and missing or invalid caches as `missing`. After each applied update, including
+withdrawal of expired feeds, the `Global` section compares the managed nftables
+sets before and after the update.
 Each distinct address, prefix or range counts as one entry. An unreadable snapshot
 produces a warning and `unknown` for the affected counts.
 
@@ -56,12 +62,13 @@ interpret its changes:
 - `[baseline]` marks a valid download with no usable previous copy. The total is
   known and both change counts are `unknown`. It counts as a downloaded feed.
 
-Feed reports describe successful downloads or cache reuse even when a firewall
-update fails. In that case the log contains only the feed reports and diagnostics.
+Feed reports also appear when a firewall update fails. A `Global` section records
+the counts only after the firewall update has been applied.
 
 Changes
 --------
 
+- `v1.2.10`: @pingou2712: Skip unavailable feeds while another feed has a valid download or cache. Apply only the local lists and report an error when all feeds are unusable.
 - `v1.2.9`: @pingou2712: Expire unavailable feeds' cached lists after 24 hours by default. Set `cache_max_age_hours` to change the limit or use `0` for unlimited reuse.
 - `v1.2.8`: @pingou2712: Update documentation.
 - `v1.2.7`: @pingou2712: Log IPv4 and IPv6 totals, additions and removals for the firewall and for each feed. Report how many feeds were downloaded or reused from cache.

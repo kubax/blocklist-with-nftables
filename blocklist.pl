@@ -28,7 +28,7 @@ my $cache_max_age_hours;
 my $log_file;
 my $white_list;
 my $black_list;
-my $version = '1.2.9';
+my $version = '1.2.10';
 
 ## binaries ##
 $ENV{PATH} = '/bin:/usr/bin:/usr/local/bin:/sbin:/usr/sbin:/usr/local/sbin';
@@ -179,7 +179,11 @@ sub main {
     my $ok = eval { refresh(\@feed_report); 1 };
     my $error = $@;
     logging($_) for @feed_report;
-    die $error unless $ok;
+    unless ($ok) {
+        chomp $error;
+        logging($error, \*STDERR);
+        exit 1;
+    }
 }
 
 sub refresh {
@@ -193,14 +197,14 @@ sub refresh {
     my @blacklist = read_list_file($black_list);
 
     logging("Generating Blocklist Array");
-    my ($blocklist, $expired_feeds) = download_blocklists($feed_report, @list_url);
+    my ($blocklist, $skipped_feeds) = download_blocklists($feed_report, @list_url);
 
     logging("Adding IPs to Blocklist");
     my ($ipv4, $ipv6) = collect_blocklist_entries($blocklist, \@blacklist, \@whitelist);
 
     unless (@$ipv4 || @$ipv6) {
-        die "Refusing to replace the blocklist with an empty ruleset\n" unless $expired_feeds;
-        logging("Warning: no entries remain after cache expiry; clearing the managed blocklist");
+        die "Refusing to replace the blocklist with an empty ruleset\n" unless $skipped_feeds;
+        logging("Warning: no entries remain after excluding unavailable feeds; clearing the managed blocklist");
     }
 
     logging("Replacing Blocklist Tables (skipped=$skipped)");
@@ -211,6 +215,10 @@ sub refresh {
 
     logging('Global');
     logging($_) for entry_counts($before, $after);
+
+    # Report the outage after nftables has applied the local lists.
+    die "Error: no usable feeds; applied only the local blacklist and whitelist\n"
+        unless @$blocklist;
 }
 
 sub entry_counts {
@@ -255,8 +263,8 @@ sub read_list_file {
 sub download_blocklists {
     my ($feed_report, @urls) = @_;
     my $http = HTTP::Tiny->new(timeout => 60);
-    make_path($cache_dir, { mode => 0700 });
-    my (@entries, @missing);
+    my @entries;
+    my $missing_feeds = 0;
     my ($downloaded_feeds, $cached_feeds, $expired_feeds) = (0, 0, 0);
 
     for my $url (uniq(@urls)) {
@@ -294,17 +302,16 @@ sub download_blocklists {
             push @$feed_report, "$url [cached]", entry_counts($cached->{sets}, $cached->{sets});
             $cached_feeds++;
         } else {
-            logging("Error: $url ($reason); no usable cached feed");
-            push @missing, $url;
+            logging("Warning: $url ($reason); no usable cached feed, skipping");
+            $missing_feeds++;
         }
     }
 
     my $summary = "Feeds: downloaded=$downloaded_feeds cached=$cached_feeds";
     $summary .= " expired=$expired_feeds" if $expired_feeds;
+    $summary .= " missing=$missing_feeds" if $missing_feeds;
     logging($summary);
-    die "Cannot refresh without a usable feed for: @missing\n" if @missing;
-    logging("Warning: all configured feeds have expired; using only local entries") unless @entries;
-    return (\@entries, $expired_feeds);
+    return (\@entries, $expired_feeds + $missing_feeds);
 }
 
 sub parse_feed {
@@ -336,6 +343,7 @@ sub parse_feed {
 
 sub write_feed_cache {
     my ($path, $content) = @_;
+    make_path($cache_dir, { mode => 0700 }) unless -d $cache_dir;
     # Rename on the same filesystem only after the whole download has been written.
     my ($fh, $temp) = tempfile(DIR => $cache_dir, UNLINK => 1);
     print {$fh} sha256_hex($content), "\n", $content or die "Could not write $temp: $!";
@@ -826,14 +834,15 @@ sub apply_ruleset {
 }
 
 sub logging {
-    my ($message) = @_;
+    my ($message, $stream) = @_;
+    $stream //= \*STDOUT;
     my ($sec, $min, $hour, $mday, $mon) = localtime();
     my @months = qw(Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec);
     my $date_time = sprintf("%s  %02d %02d:%02d:%02d", $months[$mon], $mday, $hour, $min, $sec);
 
     open my $fh, '>>', $log_file or die "Can't open logfile $log_file: $!";
     print {$fh} "$date_time $message\n";
-    print "$message\n";
+    print {$stream} "$message\n";
 }
 
 sub uniq {
