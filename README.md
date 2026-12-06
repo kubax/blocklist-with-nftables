@@ -98,7 +98,7 @@ Activating the -b flag, our IP blocking system addresses scenarios involving vir
 Example `blocklist.conf` (simple `key=value` format):
 
     # blocklist.conf
-    list_url=http://lists.blocklist.de/lists/all.txt
+    list_url=https://lists.blocklist.de/lists/all.txt
     list_url=https://www.spamhaus.org/drop/drop.txt
     log_file=/var/log/blocklist
     white_list=/etc/blocklist/whitelist
