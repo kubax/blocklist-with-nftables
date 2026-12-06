@@ -11,14 +11,23 @@ Then it will create nftables sets. One for IPv4 IPs and one for IPv6 IPs.
 
 It will then create nftables chains which log access attempts from blocked IPs to your syslog and DROP the request.
 
-Each refresh downloads all configured sources before changing the firewall. Every source must
-contain at least one valid IP address or CIDR, and at least one entry must remain after
-applying the whitelist. If a download fails, a list is empty or unusable, or nftables
-rejects the update, the current blocklist stays in effect and the script exits with an error.
-A successful refresh replaces the managed tables in a single nftables transaction, including
-when switching between input, NAT and bridge mode. Use `-c` to remove the blocklist explicitly.
+Each refresh downloads every configured URL. A complete HTTP 200 response with at least
+one valid IPv4 or IPv6 address or CIDR replaces that URL's cached copy. On a download
+error or an empty or unusable list, the script uses the last valid copy and logs its
+download time in UTC. Other sources still update, including entries they remove.
+Cached copies have no automatic expiry. Removing a URL from the configuration stops
+using its entries immediately on the next successful refresh.
 
-This can be overruled by a white and blacklist you can define in the corresponding whitelist and blacklist files.
+The optional `cache_dir` setting defaults to `/var/lib/blocklist/feeds`. The script saves
+one file per URL and checks its SHA-256 checksum before reuse. Successful downloads
+are cached even when another source has never been available. If a configured URL has
+neither a valid download nor a usable cache, the script exits with an error and keeps
+the current firewall rules. A new URL needs its own first successful download.
+
+The script combines the selected feeds with the current local blacklist and whitelist.
+If the resulting list is empty or nftables rejects it, the existing rules stay in effect.
+A successful refresh replaces the managed tables in a single nftables transaction, including
+when switching between input, NAT and bridge mode. Use `-c` to remove the managed tables.
 
 Changes
 --------

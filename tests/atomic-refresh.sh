@@ -13,7 +13,7 @@ ip link set lo up
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
 export BLOCKLIST_CONFIG="$tmp/blocklist.conf"
-export no_proxy=127.0.0.1
+export no_proxy=127.0.0.1 TZ=UTC0
 unset http_proxy HTTP_PROXY https_proxy HTTPS_PROXY all_proxy ALL_PROXY
 # Serve deterministic feeds locally, including HTTP 404 for a missing file.
 python3 -m http.server 8000 --bind 127.0.0.1 --directory "$tmp" >"$tmp/http.log" 2>&1 &
@@ -30,6 +30,7 @@ perl -MIO::Socket::INET -e '
 cat > "$BLOCKLIST_CONFIG" <<EOF
 list_url=http://127.0.0.1:8000/first
 list_url=http://127.0.0.1:8000/second
+cache_dir=$tmp/feeds
 log_file=$tmp/blocklist.log
 white_list=$tmp/whitelist
 black_list=$tmp/blacklist
@@ -49,24 +50,87 @@ expect_unchanged() {
     cmp "$tmp/before" "$tmp/after"
 }
 
-nft add table inet unrelated
-echo 192.0.2.1 >"$tmp/first"
-echo 2001:db8::1 >"$tmp/second"
-refresh
-nft get element ip blocklist ipv4 '{ 192.0.2.1 }' >/dev/null
-nft get element ip6 blocklist ipv6 '{ 2001:db8::1 }' >/dev/null
+has_element() {
+    nft get element "$1" blocklist "$2" "{ $3 }" >/dev/null 2>&1
+}
+expect_absent() {
+    if has_element "$@"; then
+        echo "Unexpected blocklist entry: $3" >&2
+        exit 1
+    fi
+}
 
-# A healthy first feed and local entries must not hide a failing second feed.
+nft add table inet unrelated
+# First source has never been fetched. The second can still populate its cache.
+printf '%s\n' '2001:db8::1' '2001:db8::8' >"$tmp/second"
+expect_unchanged
+grep -Eq '/first \(HTTP 404 [^)]*\); no usable cached feed' "$tmp/run.log"
+set -- "$tmp/feeds/"*.list
+test "$#" -eq 1
+second_cache=$1
+test -s "$second_cache"
+touch -t 202001011200.00 "$second_cache"
+rm "$tmp/second"
+printf '%s\n' '192.0.2.1' '2001:db8::1' >"$tmp/first"
+refresh
+has_element ip ipv4 192.0.2.1
+has_element ip6 ipv6 2001:db8::8
+grep -Eq '/second \(HTTP 404 [^)]*\); using cached feed from 2020-01-01 12:00:00 UTC' "$tmp/run.log"
+
+# A healthy feed adds and withdraws entries while the other one is still down.
+# Their shared IPv6 address must remain present through the cached feed alone.
 echo 192.0.2.2 >"$tmp/first"
 echo 192.0.2.3 >"$tmp/blacklist"
-rm "$tmp/second"
-expect_unchanged
-: >"$tmp/second"
-expect_unchanged
-printf '%s\n' '# no usable entries' 'invalid' '192.0.2.1/33' '2001:db8::1/129' >"$tmp/second"
-expect_unchanged
+echo 2001:db8::8 >"$tmp/whitelist"
+refresh
+has_element ip ipv4 192.0.2.2
+has_element ip ipv4 192.0.2.3
+has_element ip6 ipv6 2001:db8::1
+expect_absent ip ipv4 192.0.2.1
+expect_absent ip6 ipv6 2001:db8::8
 
+# Unusable HTTP 200 responses must not replace the last valid download.
+: >"$tmp/second"
+refresh
+has_element ip6 ipv6 2001:db8::1
+printf '%s\n' '# no usable entries' 'invalid' '192.0.2.1/33' '2001:db8::1/129' >"$tmp/second"
+refresh
+grep -Fq 'second (no valid IP addresses or networks); using cached feed from 2020-01-01 12:00:00 UTC' "$tmp/run.log"
+has_element ip6 ipv6 2001:db8::1
+
+# Local exceptions still take effect when every provider is offline.
+mv "$tmp/first" "$tmp/first.saved"
+: >"$tmp/whitelist"
+refresh
+has_element ip ipv4 192.0.2.2
+has_element ip6 ipv6 2001:db8::8
+mv "$tmp/first.saved" "$tmp/first"
+
+# Even a truncated cache with one valid IP left must be rejected.
+sed -i '$d' "$second_cache"
+expect_unchanged
+grep -Fq 'second (no valid IP addresses or networks); no usable cached feed' "$tmp/run.log"
+
+# Recovery replaces the old copy. The next outage must use the recovered version.
 echo 2001:db8::2 >"$tmp/second"
+refresh
+rm "$tmp/second"
+refresh
+has_element ip6 ipv6 2001:db8::2
+expect_absent ip6 ipv6 2001:db8::1
+echo 2001:db8::2 >"$tmp/second"
+
+# A replacement URL cannot inherit another URL's cache. Removed feeds are ignored.
+cp "$BLOCKLIST_CONFIG" "$tmp/original.conf"
+sed -i 's|:8000/second|:8000/replacement|' "$BLOCKLIST_CONFIG"
+expect_unchanged
+grep -Eq '/replacement \(HTTP 404 [^)]*\); no usable cached feed' "$tmp/run.log"
+sed -i '/:8000\/replacement/d' "$BLOCKLIST_CONFIG"
+refresh
+has_element ip ipv4 192.0.2.2
+expect_absent ip6 ipv6 2001:db8::2
+mv "$tmp/original.conf" "$BLOCKLIST_CONFIG"
+
 cat "$tmp/first" "$tmp/second" "$tmp/blacklist" >"$tmp/whitelist"
 expect_unchanged
 : >"$tmp/whitelist"
@@ -109,5 +173,5 @@ if nft list table bridge blocklist >/dev/null 2>&1; then exit 1; fi
 
 refresh -c
 test "$(nft list tables)" = "table inet unrelated"
-echo "PASS atomic refresh (input, NAT, bridge, failed updates and explicit cleanup)"
+echo "PASS per-feed cache and atomic refresh (input, NAT, bridge, failed updates and explicit cleanup)"
 ISOLATED

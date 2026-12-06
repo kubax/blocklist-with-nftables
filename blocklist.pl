@@ -3,12 +3,14 @@ use v5.32;
 use strict;
 use warnings;
 
+use Digest::SHA qw(sha256_hex);
 use Fcntl qw(:flock);
 use File::Spec;
 use File::Path qw(make_path);
 use File::Temp qw(tempfile);
 use Getopt::Long qw(GetOptions);
 use HTTP::Tiny;
+use POSIX qw(strftime);
 use Socket qw(AF_INET AF_INET6 inet_pton inet_ntop);
 use Math::BigInt;
 
@@ -20,6 +22,7 @@ use Math::BigInt;
 
 ## config ##
 my @list_url;
+my $cache_dir;
 my $log_file;
 my $white_list;
 my $black_list;
@@ -106,6 +109,7 @@ sub init {
     }
 
     @list_url   = @{ $c{list_url} };
+    $cache_dir  = $c{cache_dir} // '/var/lib/blocklist/feeds';
     $log_file   = $c{log_file};
     $white_list = $c{white_list};
     $black_list = $c{black_list};
@@ -118,6 +122,7 @@ sub init {
     print "Using the following configuration:\n";
     print "List URLs:\n";
     print "  - $_\n" for @list_url;
+    print "Feed cache: $cache_dir\n";
     print "Log file: $log_file\n";
     print "Whitelist file: $white_list\n";
     print "Blacklist file: $black_list\n\n";
@@ -219,29 +224,75 @@ sub read_list_file {
 sub download_blocklists {
     my (@urls) = @_;
     my $http = HTTP::Tiny->new(timeout => 60);
-    my @entries;
+    make_path($cache_dir, { mode => 0700 });
+    my (@entries, @missing);
 
-    for my $url (@urls) {
+    for my $url (uniq(@urls)) {
+        my $path = File::Spec->catfile($cache_dir, sha256_hex($url) . '.list');
         my $response = $http->get($url);
-        die "Can not download $url: $response->{status} $response->{reason}\n"
-            unless $response->{success};
-
-        my $has_valid_entry = 0;
-        for my $line (split /\R/, $response->{content}) {
-            $line =~ s/^\s+|\s+$//g;
-            next if $line eq '';
-            next if $line =~ /^\s*[#;]/;   # skip commented lines starting with # or ;
-            $line =~ s/\s*[#;].*$//;       # strip inline comments (# or ;)
-            $line =~ s/^\s+|\s+$//g;
-            next if $line eq '';
-            $has_valid_entry ||= is_ipv4($line) || is_ipv6($line);
-            push @entries, $line;
+        my $reason = "HTTP $response->{status} $response->{reason}";
+        if ($response->{status} == 200) {
+            my @fresh = parse_feed($response->{content});
+            if (@fresh) {
+                write_feed_cache($path, $response->{content});
+                push @entries, @fresh;
+                logging("Downloaded blocklist from $url");
+                next;
+            }
+            $reason = 'no valid IP addresses or networks';
         }
-        die "No valid IP addresses or networks in $url\n" unless $has_valid_entry;
-        logging("Downloaded blocklist from $url");
+
+        my ($content, $mtime) = read_feed_cache($path);
+        my @cached = defined $content ? parse_feed($content) : ();
+        if (@cached) {
+            my $date = strftime('%Y-%m-%d %H:%M:%S UTC', gmtime($mtime));
+            logging("Warning: $url ($reason); using cached feed from $date");
+            push @entries, @cached;
+        } else {
+            logging("Error: $url ($reason); no usable cached feed");
+            push @missing, $url;
+        }
     }
 
+    die "Cannot refresh without a usable feed for: @missing\n" if @missing;
     return @entries;
+}
+
+sub parse_feed {
+    my ($content) = @_;
+    my @entries;
+    my $has_valid_entry = 0;
+    for my $line (split /\R/, $content) {
+        $line =~ s/\s*[#;].*$//;
+        $line =~ s/^\s+|\s+$//g;
+        next if $line eq '';
+        $has_valid_entry ||= is_ipv4($line) || is_ipv6($line);
+        push @entries, $line;
+    }
+    return unless $has_valid_entry;
+    return @entries;
+}
+
+sub write_feed_cache {
+    my ($path, $content) = @_;
+    # Rename on the same filesystem only after the whole download has been written.
+    my ($fh, $temp) = tempfile(DIR => $cache_dir, UNLINK => 1);
+    print {$fh} sha256_hex($content), "\n", $content or die "Could not write $temp: $!";
+    close $fh or die "Could not close $temp: $!";
+    rename $temp, $path or die "Could not replace $path: $!";
+}
+
+sub read_feed_cache {
+    my ($path) = @_;
+    open my $fh, '<', $path or return;
+    my $checksum = <$fh>;
+    my $mtime = (stat $fh)[9];
+    local $/;
+    my $content = <$fh>;
+    close $fh or return;
+    return unless defined $mtime && defined $content && defined $checksum
+        && $checksum eq sha256_hex($content) . "\n";
+    return ($content, $mtime);
 }
 
 sub collect_blocklist_entries {
