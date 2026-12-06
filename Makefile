@@ -9,9 +9,11 @@ PKG_NAME=$(NAME)-$(VERSION)
 PKG=$(PKG_DIR)/$(PKG_NAME).tar.gz
 SIG=$(PKG_DIR)/$(PKG_NAME).asc
 
-PREFIX?=/
-SBIN_DIR=$(PREFIX)/sbin/
+# Destination root for a staged installation.
+PREFIX?=
+SBIN_DIR=$(PREFIX)/sbin
 ETC_DIR=$(PREFIX)/etc/$(NAME)
+SYSTEMD_DIR=$(PREFIX)/usr/lib/systemd/system
 
 pkg:
 	mkdir -p $(PKG_DIR)
@@ -33,6 +35,7 @@ all: $(PKG) $(SIG)
 
 test:
 	perl -c blocklist.pl
+	sh tests/install.sh
 	sh tests/atomic-refresh.sh
 
 tag:
@@ -42,14 +45,23 @@ tag:
 release: $(PKG) $(SIG) tag
 
 install:
-	mkdir -p $(SBIN_DIR)
-	cp -r $(SBIN_FILES) $(SBIN_DIR)/
-	mkdir -p $(ETC_DIR)
-	cp -r $(ETC_FILES) $(ETC_DIR)/
+	mkdir -p "$(SBIN_DIR)" "$(ETC_DIR)" "$(SYSTEMD_DIR)"
+	install -m 0755 $(SBIN_FILES) "$(SBIN_DIR)/"
+	install -m 0644 systemd/blocklist.service systemd/blocklist.timer "$(SYSTEMD_DIR)/"
+	@set -e; for file in $(ETC_FILES); do \
+		dest="$(ETC_DIR)/$$file"; \
+		if [ -e "$$dest" ] || [ -L "$$dest" ]; then continue; fi; \
+		tmp=$$(mktemp "$(ETC_DIR)/.$$file.XXXXXXXX"); \
+		trap 'rm -f -- "$$tmp"' EXIT; \
+		install -m 0644 "$$file" "$$tmp"; \
+		mv -nT "$$tmp" "$$dest"; \
+		rm -f -- "$$tmp"; \
+	done
 
 uninstall:
-	rm -f $(SBIN_DIR)/$(SBIN_FILES)
-	rm -rf $(ETC_DIR)
+	rm -f "$(SBIN_DIR)/$(SBIN_FILES)"
+	rm -f "$(SYSTEMD_DIR)/blocklist.service" "$(SYSTEMD_DIR)/blocklist.timer"
+	rm -rf "$(ETC_DIR)"
 
 
 .PHONY: build sign clean test tag release install uninstall all

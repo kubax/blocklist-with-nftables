@@ -82,13 +82,18 @@ Activating the -b flag, our IP blocking system addresses scenarios involving vir
 
 ## INSTALL ##
 
-1. Make sure you have Perl 5.32+ and nftables installed! If not you can usually install it with your distribution software management tool. E.g. apt for Debian/Ubuntu/Mint.
+1. Install Perl 5.32+, nftables and make. If not you can usually install it with your distribution software management tool. E.g. apt for Debian/Ubuntu/Mint.
 
-		apt-get install perl nftables
+		apt-get install perl nftables make
 
 2. Download the ZIP, or Clone the repository, to a folder on your system.
 
-3. Edit `blocklist.conf` with your favorite text editor and set up your blocklist URLs, log file path, whitelist path, and blacklist path. The script now loads these values from this external config file instead of executing Perl code.
+3. From the repository directory, run `sudo make install`. Then edit
+   `/etc/blocklist/blocklist.conf` to choose your feeds and local paths. On upgrade,
+   rerun `sudo make install`. It updates the executable and the systemd units.
+   It creates `blocklist.conf`, `whitelist`, and `blacklist` individually when missing.
+   Existing local copies are preserved. The separate `make uninstall` target removes
+   `/etc/blocklist/`. For a staged installation, use `make install PREFIX=/path/to/staging-root`.
 
 Example `blocklist.conf` (simple `key=value` format):
 
@@ -125,9 +130,9 @@ Example `blocklist.conf` (simple `key=value` format):
 		4.4.4.4
 	 	5.5.5.5
 
-That's it. If you want to manually run the script just cd to the folder where the script is located and run
+To run the installed script manually in input mode:
 
-	./blocklist.pl
+	sudo /sbin/blocklist.pl
 
 ## Scheduling Execution
 ### Using a Cron Job
@@ -145,82 +150,31 @@ Create an cronjob. I have and hourly cronjob in /etc/crontab
 
 ### Using systemd
 
-#### Automated Approach
-
-The helper script `create_symlinks.sh` creates or replaces the systemd symlinks:
-
-- `/etc/systemd/system/blocklist.service`
-- `/etc/systemd/system/blocklist.timer`
-
-It points them to the files under `/etc/blocklist/systemd/` and prompts before replacing any existing symlink.
-
-If you installed the package via `make install`, make sure the systemd files are available under `/etc/blocklist/systemd/` before running the script. If you are running from the repository directly, you can copy the `systemd/` directory into `/etc/blocklist/` first.
-
-To execute the script, run:
-
-```bash
-sudo /etc/blocklist/systemd/create_symlinks.sh
-```
-
-If the helper script is not installed in that location, use the repository version instead:
-
-```bash
-sudo ./systemd/create_symlinks.sh
-```
-
-Then reload systemd and enable the timer:
+`make install` installs `blocklist.service` and `blocklist.timer` in
+`/usr/lib/systemd/system/`. The service runs `/sbin/blocklist.pl -n` in NAT mode.
+After installation, run:
 
 ```bash
 sudo systemctl daemon-reload
-sudo systemctl enable blocklist.timer
-sudo systemctl start blocklist.timer
+sudo systemctl enable --now blocklist.timer
 ```
 
-#### Manual Method
+On upgrade, run `sudo systemctl daemon-reload` so systemd reads the updated units.
+If you previously used `create_symlinks.sh` or installed units manually in
+`/etc/systemd/system/`, those take precedence. Inspect them with
+`systemctl cat blocklist.service blocklist.timer`. Transfer any local changes to drop-ins, then
+move the old unit files or links out of `/etc/systemd/system/`. Reload systemd
+and run `sudo systemctl reenable blocklist.timer` if the old timer was enabled.
 
-Create `blocklist.service` and `blocklist.timer` in `/etc/systemd/system/`.
-
-In `blocklist.service`:
+To change the mode, use `sudo systemctl edit blocklist.service`. For bridge mode:
 
 ```ini
-[Unit]
-Description=Run blocklist script
-
 [Service]
-Type=oneshot
-# If installed via `make install` (default):
-ExecStart=/sbin/blocklist.pl
-
-# Or if you run from repo/source location:
-# ExecStart=/usr/bin/perl /path/to/the/script/blocklist.pl
+ExecStart=
+ExecStart=/sbin/blocklist.pl -b
 ```
 
-In `blocklist.timer`:
-
-```ini
-[Unit]
-Description=Timer for blocklist script
-
-[Timer]
-# Start 1 minute after boot
-OnBootSec=1min
-# Execute every hour
-OnUnitActiveSec=1h
-
-[Install]
-WantedBy=timers.target
-```
-
-Enable and start the timer:
-
-```bash
-sudo systemctl daemon-reload
-sudo systemctl enable blocklist.timer
-sudo systemctl start blocklist.timer
-```
-
-To use the bridge blocking option with systemd, modify `ExecStart` in `blocklist.service` to include `-b`.
-To use the nat blocking option with systemd, modify `ExecStart` in `blocklist.service` to include `-n`.
+For input mode, use `ExecStart=/sbin/blocklist.pl` in the same override.
 
 ## CLEANUP ##
 If you want to remove the managed nftables tables just run
