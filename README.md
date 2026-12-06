@@ -13,19 +13,30 @@ It will then create nftables chains which log access attempts from blocked IPs t
 
 Each refresh downloads every configured URL. A complete HTTP 200 response with at least
 one valid IPv4 or IPv6 address or CIDR replaces that URL's cached copy. On a download
-error or an empty or unusable list, the script uses the last valid copy and logs its
-download time in UTC. Other sources still update, including entries they remove.
-Cached copies have no automatic expiry. Removing a URL from the configuration stops
-using its entries immediately on the next successful refresh.
+error or an empty or unusable list, the script can reuse the cached copy and logs its
+last valid download time in UTC.
 
-The optional `cache_dir` setting defaults to `/var/lib/blocklist/feeds`. The script saves
-one file per URL and checks its SHA-256 checksum before reuse. Successful downloads
-are cached even when another source has never been available. If a configured URL has
-neither a valid download nor a usable cache, the script exits with an error and keeps
-the current firewall rules. A new URL needs its own first successful download.
+`cache_max_age_hours` defaults to 24, including when omitted. Set it to a whole
+number of hours, or to 0 for unlimited reuse. The age comes from the cache file's
+modification time. Each valid download replaces the file, even when the content
+is identical. Reading the cache during an outage preserves that timestamp.
+
+At the first refresh at or beyond the age limit, an unavailable feed is excluded.
+Its file stays on disk for comparison when downloads resume. Entries shared with
+another active source or the local blacklist remain subject to the usual whitelist.
+If all feeds expire, the script applies just the local lists and logs a warning.
+Removing a URL from the configuration drops its contribution on the next successful refresh.
+
+The optional `cache_dir` setting defaults to `/var/lib/blocklist/feeds`. Each
+filename is the SHA-256 of the exact URL followed by `.list`. The script checks
+the content checksum before reuse. A failed download with a missing or invalid
+cache still aborts the firewall update, even if other feeds have expired. Valid
+downloads from other sources are saved for the next run.
 
 The script combines the selected feeds with the current local blacklist and whitelist.
-If the resulting list is empty or nftables rejects it, the existing rules stay in effect.
+If the resulting list is empty, the existing rules stay in effect except when an
+expired feed was excluded. In that case the blocklist can become empty, allowing
+stale entries to be withdrawn. A rejected nftables transaction preserves the existing rules.
 A successful refresh replaces the managed tables in a single nftables transaction, including
 when switching between input, NAT and bridge mode. Use `-c` to remove the managed tables.
 
@@ -41,6 +52,7 @@ interpret its changes:
 
 - `[downloaded]` compares the download with the last valid cache for that URL.
 - `[cached]` uses the last valid copy, so both change counts are zero.
+- `[expired]` reports the last valid download time. The feed contributes no entries.
 - `[baseline]` marks a valid download with no usable previous copy. The total is
   known and both change counts are `unknown`. It counts as a downloaded feed.
 
@@ -50,6 +62,7 @@ update fails. In that case the log contains only the feed reports and diagnostic
 Changes
 --------
 
+- `v1.2.9`: @pingou2712: Expire unavailable feeds' cached lists after 24 hours by default. Set `cache_max_age_hours` to change the limit or use `0` for unlimited reuse.
 - `v1.2.8`: @pingou2712: Update documentation.
 - `v1.2.7`: @pingou2712: Log IPv4 and IPv6 totals, additions and removals for the firewall and for each feed. Report how many feeds were downloaded or reused from cache.
 - `v1.2.6`: @pingou2712: Use HTTPS for the default Blocklist.de feed. Existing installations can update the URL in their local `blocklist.conf`.
@@ -126,6 +139,7 @@ Example `blocklist.conf` (simple `key=value` format):
     # blocklist.conf
     list_url=https://lists.blocklist.de/lists/all.txt
     list_url=https://www.spamhaus.org/drop/drop.txt
+    cache_max_age_hours=24
     log_file=/var/log/blocklist
     white_list=/etc/blocklist/whitelist
     black_list=/etc/blocklist/blacklist

@@ -24,10 +24,11 @@ use Math::BigInt;
 ## config ##
 my @list_url;
 my $cache_dir;
+my $cache_max_age_hours;
 my $log_file;
 my $white_list;
 my $black_list;
-my $version = '1.2.8';
+my $version = '1.2.9';
 
 ## binaries ##
 $ENV{PATH} = '/bin:/usr/bin:/usr/local/bin:/sbin:/usr/sbin:/usr/local/sbin';
@@ -88,8 +89,11 @@ sub init {
             next if $line =~ /^\s*[#;]/;
             $line =~ s/\s*[#;].*$//;    # strip inline comments (# or ;)
         next if $line =~ /^\s*$/;
-        if ($line =~ /^([^=\s]+)\s*=\s*(.+)$/) {
+        if ($line =~ /^([^=\s]+)\s*=\s*(.*)$/) {
             my ($k, $v) = ($1, $2);
+            die "cache_max_age_hours must be a non-negative integer\n"
+                if $k eq 'cache_max_age_hours' && $v !~ /\A[0-9]+\z/;
+            next if $v eq '';
             if ($k eq 'list_url') {
                 push @{ $c{list_url} }, $v;
             } else {
@@ -105,6 +109,7 @@ sub init {
 
     @list_url   = @{ $c{list_url} };
     $cache_dir  = $c{cache_dir} // '/var/lib/blocklist/feeds';
+    $cache_max_age_hours = $c{cache_max_age_hours} // 24;
     $log_file   = $c{log_file};
     $white_list = $c{white_list};
     $black_list = $c{black_list};
@@ -188,12 +193,15 @@ sub refresh {
     my @blacklist = read_list_file($black_list);
 
     logging("Generating Blocklist Array");
-    my @blocklist = download_blocklists($feed_report, @list_url);
+    my ($blocklist, $expired_feeds) = download_blocklists($feed_report, @list_url);
 
     logging("Adding IPs to Blocklist");
-    my ($ipv4, $ipv6) = collect_blocklist_entries(\@blocklist, \@blacklist, \@whitelist);
+    my ($ipv4, $ipv6) = collect_blocklist_entries($blocklist, \@blacklist, \@whitelist);
 
-    die "Refusing to replace the blocklist with an empty ruleset\n" unless @$ipv4 || @$ipv6;
+    unless (@$ipv4 || @$ipv6) {
+        die "Refusing to replace the blocklist with an empty ruleset\n" unless $expired_feeds;
+        logging("Warning: no entries remain after cache expiry; clearing the managed blocklist");
+    }
 
     logging("Replacing Blocklist Tables (skipped=$skipped)");
     my @old_families = managed_table_families();
@@ -249,7 +257,7 @@ sub download_blocklists {
     my $http = HTTP::Tiny->new(timeout => 60);
     make_path($cache_dir, { mode => 0700 });
     my (@entries, @missing);
-    my ($downloaded_feeds, $cached_feeds) = (0, 0);
+    my ($downloaded_feeds, $cached_feeds, $expired_feeds) = (0, 0, 0);
 
     for my $url (uniq(@urls)) {
         my $path = File::Spec->catfile($cache_dir, sha256_hex($url) . '.list');
@@ -275,6 +283,12 @@ sub download_blocklists {
 
         if ($cached) {
             my $date = strftime('%Y-%m-%d %H:%M:%S UTC', gmtime($mtime));
+            if ($cache_max_age_hours > 0 && time() - $mtime >= $cache_max_age_hours * 3600) {
+                logging("Warning: $url ($reason); cached feed from $date expired (limit: ${cache_max_age_hours}h)");
+                push @$feed_report, "$url [expired]", "  No entries used. Last valid download: $date";
+                $expired_feeds++;
+                next;
+            }
             logging("Warning: $url ($reason); using cached feed from $date");
             push @entries, @{ $cached->{entries} };
             push @$feed_report, "$url [cached]", entry_counts($cached->{sets}, $cached->{sets});
@@ -285,9 +299,12 @@ sub download_blocklists {
         }
     }
 
-    logging("Feeds: downloaded=$downloaded_feeds cached=$cached_feeds");
+    my $summary = "Feeds: downloaded=$downloaded_feeds cached=$cached_feeds";
+    $summary .= " expired=$expired_feeds" if $expired_feeds;
+    logging($summary);
     die "Cannot refresh without a usable feed for: @missing\n" if @missing;
-    return @entries;
+    logging("Warning: all configured feeds have expired; using only local entries") unless @entries;
+    return (\@entries, $expired_feeds);
 }
 
 sub parse_feed {

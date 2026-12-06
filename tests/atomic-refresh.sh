@@ -33,6 +33,7 @@ cat > "$BLOCKLIST_CONFIG" <<EOF
 list_url=$first_url
 list_url=$second_url
 cache_dir=$tmp/feeds
+cache_max_age_hours=0
 log_file=$tmp/blocklist.log
 white_list=$tmp/whitelist
 black_list=$tmp/blacklist
@@ -255,6 +256,52 @@ refresh
 expect_counts Global 2 0 0  1 0 0
 expect_counts "$first_url [downloaded]" 1 0 1  1 0 0
 expect_counts "$second_url [downloaded]" 1 0 0  0 0 0
+
+# Existing configs inherit a 24-hour limit. Cache reads must not reset its age.
+sed -i '/^cache_max_age_hours=/d' "$BLOCKLIST_CONFIG"
+printf '%s\n' '192.0.2.10' '192.0.2.11' >"$tmp/first"
+printf '%s\n' '192.0.2.10' '2001:db8::8' >"$tmp/second"
+echo '192.0.2.90' >"$tmp/blacklist"
+: >"$tmp/whitelist"
+refresh
+mv "$tmp/second" "$tmp/second.saved"
+touch -d '23 hours ago' "$second_cache"
+mtime=$(stat -c %Y "$second_cache")
+refresh
+grep -Fxq 'Feeds: downloaded=1 cached=1' "$tmp/run.log"
+test "$(stat -c %Y "$second_cache")" = "$mtime"
+has_element ip6 ipv6 2001:db8::8
+
+touch -d '24 hours ago' "$second_cache"
+mtime=$(stat -c %Y "$second_cache")
+refresh
+grep -Fxq "$second_url [expired]" "$tmp/run.log"
+grep -Fxq 'Feeds: downloaded=1 cached=0 expired=1' "$tmp/run.log"
+test "$(stat -c %Y "$second_cache")" = "$mtime"
+expect_absent ip6 ipv6 2001:db8::8
+has_element ip ipv4 192.0.2.10
+has_element ip ipv4 192.0.2.90
+
+# Extending the limit allows reuse. A valid identical download renews the copy.
+echo 'cache_max_age_hours=48' >>"$BLOCKLIST_CONFIG"
+refresh
+has_element ip6 ipv6 2001:db8::8
+mv "$tmp/second.saved" "$tmp/second"
+refresh
+expect_counts "$second_url [downloaded]" 1 0 0  1 0 0
+test "$(stat -c %Y "$second_cache")" -gt "$mtime"
+
+# Even when all caches expire, apply local entries and preserve unrelated rules.
+touch -d '49 hours ago' "$tmp/feeds/"*.list
+rm "$tmp/first" "$tmp/second"
+refresh
+grep -Fxq 'Feeds: downloaded=0 cached=0 expired=2' "$tmp/run.log"
+expect_counts Global 1 0 2  0 0 1
+has_element ip ipv4 192.0.2.90
+: >"$tmp/blacklist"
+refresh
+expect_counts Global 0 0 1  0 0 0
+test "$(nft list tables)" = "table inet unrelated"
 
 refresh -c
 test "$(nft list tables)" = "table inet unrelated"

@@ -1,5 +1,5 @@
 NAME=blocklist
-VERSION=1.2.8
+VERSION=1.2.9
 
 SBIN_FILES=blocklist.pl
 ETC_FILES=blocklist.conf blacklist whitelist
