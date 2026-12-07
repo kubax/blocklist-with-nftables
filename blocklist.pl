@@ -30,7 +30,7 @@ use constant APPLY_GRACE_SECONDS => 24 * 3600;
 my $log_file;
 my $white_list;
 my $black_list;
-my $version = '1.2.11';
+my $version = '1.2.12';
 
 ## binaries ##
 $ENV{PATH} = '/bin:/usr/bin:/usr/local/bin:/sbin:/usr/sbin:/usr/local/sbin';
@@ -106,7 +106,7 @@ sub init {
     }
     close $cfg;
 
-    if (!exists $c{list_url} || !exists $c{log_file} || !exists $c{white_list} || !exists $c{black_list}) {
+    if (!exists $c{list_url} || !exists $c{white_list} || !exists $c{black_list}) {
         die "Invalid config file: missing required configuration keys";
     }
 
@@ -121,13 +121,15 @@ sub init {
     ensure_log_file_exists();
     ensure_list_files_exist();
 
+    # Make progress visible to the journal while a refresh is still running.
+    STDOUT->autoflush(1);
     # print the version and config for debugging
     print "blocklist-with-nftables version $version\n";
     print "Using the following configuration:\n";
     print "List URLs:\n";
     print "  - $_\n" for @list_url;
     print "Feed cache: $cache_dir\n";
-    print "Log file: $log_file\n";
+    print "Log file: $log_file\n" if defined $log_file;
     print "Whitelist file: $white_list\n";
     print "Blacklist file: $black_list\n\n";
 
@@ -908,13 +910,15 @@ sub apply_ruleset {
 sub logging {
     my ($message, $stream) = @_;
     $stream //= \*STDOUT;
+    print {$stream} "$message\n";
+    return unless defined $log_file;
+
     my ($sec, $min, $hour, $mday, $mon) = localtime();
     my @months = qw(Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec);
     my $date_time = sprintf("%s  %02d %02d:%02d:%02d", $months[$mon], $mday, $hour, $min, $sec);
 
     open my $fh, '>>', $log_file or die "Can't open logfile $log_file: $!";
     print {$fh} "$date_time $message\n";
-    print {$stream} "$message\n";
 }
 
 sub uniq {

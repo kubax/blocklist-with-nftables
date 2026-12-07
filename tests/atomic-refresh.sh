@@ -81,6 +81,15 @@ expect_absent() {
     fi
 }
 
+# With file logging disabled, both progress and errors remain available to systemd.
+sed 's/^log_file=/#log_file=/' "$BLOCKLIST_CONFIG" >"$tmp/no-file.conf"
+status=0
+BLOCKLIST_CONFIG="$tmp/no-file.conf" perl ./blocklist.pl >"$tmp/stdout" 2>"$tmp/stderr" || status=$?
+test "$status" -eq 1
+grep -Fxq 'Feeds: downloaded=0 cached=0 missing=2' "$tmp/stdout"
+grep -Fxq 'Error: no usable feeds; applied only the local blacklist and whitelist' "$tmp/stderr"
+test ! -e "$tmp/blocklist.log"
+
 nft add table inet unrelated
 nft 'add set inet unrelated ipv4 { type ipv4_addr; }'
 nft 'add element inet unrelated ipv4 { 203.0.113.1 }'
@@ -114,6 +123,12 @@ set -- "$tmp/feeds/"*.list
 test "$#" -eq 1
 second_cache=$1
 test -s "$second_cache"
+
+# Switching an existing installation to output only leaves its old log intact.
+cp "$tmp/blocklist.log" "$tmp/log-before"
+BLOCKLIST_CONFIG="$tmp/no-file.conf" refresh
+grep -Fxq 'Global' "$tmp/run.log"
+cmp "$tmp/log-before" "$tmp/blocklist.log"
 
 # With the only cached feed corrupted, drop its old entries unless blocked locally.
 mv "$tmp/second" "$tmp/second.saved"

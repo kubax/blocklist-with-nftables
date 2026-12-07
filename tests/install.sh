@@ -27,8 +27,12 @@ for file in blocklist.conf whitelist blacklist; do
     cmp "$file" "$etc/$file"
 done
 
+grep -Fxq '#log_file=/var/log/blocklist' "$etc/blocklist.conf"
+if grep -Eq '^[[:space:]]*log_file[[:space:]]*=' "$etc/blocklist.conf"; then exit 1; fi
+
 # Locally selected feeds and lists must survive while the program and units update.
 printf '%s\n' 'list_url=https://example.org/local-feed' >"$etc/blocklist.conf"
+echo "log_file=$tmp/existing.log" >>"$etc/blocklist.conf"
 echo 192.0.2.1 >"$etc/whitelist"
 echo 2001:db8::1 >"$etc/blacklist"
 chmod 0600 "$etc/blocklist.conf"
