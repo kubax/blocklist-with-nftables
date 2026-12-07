@@ -3,12 +3,15 @@ use v5.32;
 use strict;
 use warnings;
 
+use Digest::SHA qw(sha256_hex);
 use Fcntl qw(:flock);
 use File::Spec;
 use File::Path qw(make_path);
 use File::Temp qw(tempfile);
 use Getopt::Long qw(GetOptions);
 use HTTP::Tiny;
+use JSON::PP ();
+use POSIX qw(strftime);
 use Socket qw(AF_INET AF_INET6 inet_pton inet_ntop);
 use Math::BigInt;
 
@@ -20,10 +23,14 @@ use Math::BigInt;
 
 ## config ##
 my @list_url;
+my $cache_dir;
+my $cache_max_age_hours;
+my $state_dir;
+use constant APPLY_GRACE_SECONDS => 24 * 3600;
 my $log_file;
 my $white_list;
 my $black_list;
-my $version = '1.2.1';
+my $version = '1.2.12';
 
 ## binaries ##
 $ENV{PATH} = '/bin:/usr/bin:/usr/local/bin:/sbin:/usr/sbin:/usr/local/sbin';
@@ -32,13 +39,7 @@ my $nft = $ENV{NFT} // "nft";
 my $table = "blocklist";
 my $mode  = "input";
 
-my %stats = (
-    added      => 0,
-    removed    => 0,
-    skipped    => 0,
-    added_ipv4 => 0,
-    added_ipv6 => 0,
-);
+my $skipped = 0;
 
 open my $self, '<', $0 or die "Couldn't open self: $!";
 flock $self, LOCK_EX | LOCK_NB or die "This script is already running\n";
@@ -61,8 +62,11 @@ sub init {
     usage(0) if $help;
     die "Options --bridge and --nat are mutually exclusive\n" if $bridge && $nat;
 
-    cleanup_all() if $cleanup;
-    exit 0 if $cleanup;
+    if ($cleanup) {
+        my $error = apply_ruleset(managed_table_deletions(managed_table_families()));
+        die "$error\n" if defined $error;
+        exit 0;
+    }
 
     $mode = "bridge" if $bridge;
     $mode = "nat"    if $nat;
@@ -88,8 +92,11 @@ sub init {
             next if $line =~ /^\s*[#;]/;
             $line =~ s/\s*[#;].*$//;    # strip inline comments (# or ;)
         next if $line =~ /^\s*$/;
-        if ($line =~ /^([^=\s]+)\s*=\s*(.+)$/) {
+        if ($line =~ /^([^=\s]+)\s*=\s*(.*)$/) {
             my ($k, $v) = ($1, $2);
+            die "cache_max_age_hours must be a non-negative integer\n"
+                if $k eq 'cache_max_age_hours' && $v !~ /\A[0-9]+\z/;
+            next if $v eq '';
             if ($k eq 'list_url') {
                 push @{ $c{list_url} }, $v;
             } else {
@@ -99,11 +106,14 @@ sub init {
     }
     close $cfg;
 
-    if (!exists $c{list_url} || !exists $c{log_file} || !exists $c{white_list} || !exists $c{black_list}) {
+    if (!exists $c{list_url} || !exists $c{white_list} || !exists $c{black_list}) {
         die "Invalid config file: missing required configuration keys";
     }
 
     @list_url   = @{ $c{list_url} };
+    $cache_dir  = $c{cache_dir} // '/var/lib/blocklist/feeds';
+    $cache_max_age_hours = $c{cache_max_age_hours} // 24;
+    $state_dir = $c{state_dir} // '/var/lib/blocklist';
     $log_file   = $c{log_file};
     $white_list = $c{white_list};
     $black_list = $c{black_list};
@@ -111,12 +121,15 @@ sub init {
     ensure_log_file_exists();
     ensure_list_files_exist();
 
+    # Make progress visible to the journal while a refresh is still running.
+    STDOUT->autoflush(1);
     # print the version and config for debugging
     print "blocklist-with-nftables version $version\n";
     print "Using the following configuration:\n";
     print "List URLs:\n";
     print "  - $_\n" for @list_url;
-    print "Log file: $log_file\n";
+    print "Feed cache: $cache_dir\n";
+    print "Log file: $log_file\n" if defined $log_file;
     print "Whitelist file: $white_list\n";
     print "Blacklist file: $black_list\n\n";
 
@@ -167,9 +180,21 @@ EOF
 }
 
 sub main {
+    # Keep only the formatted feed counts until the firewall outcome is known.
+    my @feed_report;
+    my $ok = eval { refresh(\@feed_report); 1 };
+    my $error = $@;
+    logging($_) for @feed_report;
+    unless ($ok) {
+        chomp $error;
+        logging($error, \*STDERR);
+        exit 1;
+    }
+}
+
+sub refresh {
+    my ($feed_report) = @_;
     logging("Starting blocklist refresh");
-    logging("Removing Blocklist Tables");
-    cleanup_all();
 
     logging("Generating Whitelist Array");
     my @whitelist = read_list_file($white_list);
@@ -178,21 +203,112 @@ sub main {
     my @blacklist = read_list_file($black_list);
 
     logging("Generating Blocklist Array");
-    my @blocklist = download_blocklists(@list_url);
+    my ($blocklist, $skipped_feeds) = download_blocklists($feed_report, @list_url);
 
     logging("Adding IPs to Blocklist");
-    my ($ipv4, $ipv6) = collect_blocklist_entries(\@blocklist, \@blacklist, \@whitelist);
+    my ($ipv4, $ipv6) = collect_blocklist_entries($blocklist, \@blacklist, \@whitelist);
 
-    logging("Adding Blocklist to ruleset");
-    apply_blocklist($ipv4, $ipv6);
+    unless (@$ipv4 || @$ipv6) {
+        die "Refusing to replace the blocklist with an empty ruleset\n" unless $skipped_feeds;
+        logging("Warning: no entries remain after excluding unavailable feeds; clearing the managed blocklist");
+    }
 
-    logging("Starting Cleanup");
-    logging(
-        "We added $stats{added} (IPv4 = $stats{added_ipv4}, IPv6 = $stats{added_ipv6}), "
-        . "removed $stats{removed}, skipped $stats{skipped} Rules"
-    );
+    logging("Replacing Blocklist Tables (skipped=$skipped)");
+    my @old_families = managed_table_families();
+    my $before = read_blocklist_sets(\@old_families);
+    my $rules = blocklist_ruleset($ipv4, $ipv6, @old_families);
+    my $error = apply_ruleset($rules);
+    my $outage;
+    if (defined $error) {
+        $outage = recover_rejected_update($error, scalar @$blocklist, \@blacklist, \@whitelist);
+    } elsif (@$blocklist && length $rules) {
+        write_apply_time('last-feed-apply');
+        my $first_failure = File::Spec->catfile($state_dir, 'first-apply-failure');
+        unlink $first_failure or $!{ENOENT} or die "Could not remove $first_failure: $!";
+    }
 
-    exit 0;
+    my $after = read_blocklist_sets();
+
+    logging('Global');
+    logging($_) for entry_counts($before, $after);
+
+    die "$outage\n" if defined $outage;
+    # Report the outage after nftables has applied the local lists.
+    die "Error: no usable feeds; applied only the local blacklist and whitelist\n"
+        unless @$blocklist;
+}
+
+# Store Unix seconds in the file itself so copying or touching it cannot reset the clock.
+sub read_apply_time {
+    my ($name) = @_;
+    my $path = File::Spec->catfile($state_dir, $name);
+    my $fh;
+    unless (open $fh, '<', $path) {
+        return if $!{ENOENT};
+        die "Could not read $path: $!";
+    }
+    local $/;
+    local $! = 0;
+    my $stamp = <$fh>;
+    die "Could not read $path: $!" if $!;
+    close $fh or die "Could not close $path: $!";
+    return $1 if defined $stamp && $stamp =~ /\A([0-9]{1,12})\n?\z/ && $1 <= time();
+    logging("Warning: invalid timestamp in $path; treating its age as unknown");
+    return;
+}
+
+sub write_apply_time {
+    my ($name) = @_;
+    my $now = time();
+    atomic_write($state_dir, File::Spec->catfile($state_dir, $name), "$now\n");
+    return $now;
+}
+
+sub recover_rejected_update {
+    my ($error, $had_feed, $blacklist, $whitelist) = @_;
+    logging("Error: $error");
+    my $since = read_apply_time('last-feed-apply') // read_apply_time('first-apply-failure');
+    $since //= write_apply_time('first-apply-failure');
+    my $deadline = $since + APPLY_GRACE_SECONDS;
+    if (time() < $deadline) {
+        my $until = strftime('%Y-%m-%d %H:%M:%S UTC', gmtime($deadline));
+        die "Keeping the existing blocklist during the 24-hour grace period (until $until)\n";
+    }
+
+    # When all feeds were unusable, the rejected batch already contained only local rules.
+    if ($had_feed) {
+        logging("Retrying with only the local blacklist and whitelist");
+        my ($ipv4, $ipv6) = collect_blocklist_entries([], $blacklist, $whitelist);
+        my $local_error = apply_ruleset(blocklist_ruleset($ipv4, $ipv6, managed_table_families()));
+        return "Error: feed update rejected; applied only the local blacklist and whitelist"
+            unless defined $local_error;
+        logging("Error: $local_error");
+    }
+
+    logging("Local update rejected; removing only the managed blocklist tables");
+    my $cleanup_error = apply_ruleset(managed_table_deletions(managed_table_families()));
+    die "Error: cleanup failed; previous blocklist rules may still be active: $cleanup_error\n"
+        if defined $cleanup_error;
+    return "Error: managed blocklist tables cleared, including local blocks";
+}
+
+sub entry_counts {
+    my ($before, $after) = @_;
+    my @lines;
+    for my $label (qw(IPv4 IPv6)) {
+        my $set = lc $label;
+        my ($loaded, $added, $removed) = ('unknown') x 3;
+        $loaded = keys %{ $after->{$set} } if $after;
+        if ($before && $after) {
+            my $old = $before->{$set};
+            my $new = $after->{$set};
+            my $common = $old == $new ? $loaded : grep { exists $old->{$_} } keys %$new;
+            $added = $loaded - $common;
+            $removed = keys(%$old) - $common;
+        }
+        push @lines, "  $label: loaded=$loaded added=$added removed=$removed";
+    }
+    return @lines;
 }
 
 sub read_list_file {
@@ -216,28 +332,106 @@ sub read_list_file {
 }
 
 sub download_blocklists {
-    my (@urls) = @_;
+    my ($feed_report, @urls) = @_;
     my $http = HTTP::Tiny->new(timeout => 60);
     my @entries;
+    my $missing_feeds = 0;
+    my ($downloaded_feeds, $cached_feeds, $expired_feeds) = (0, 0, 0);
 
-    for my $url (@urls) {
+    for my $url (uniq(@urls)) {
+        my $path = File::Spec->catfile($cache_dir, sha256_hex($url) . '.list');
         my $response = $http->get($url);
-        die "Can not download $url: $response->{status} $response->{reason}\n"
-            unless $response->{success};
-
-        for my $line (split /\R/, $response->{content}) {
-            $line =~ s/^\s+|\s+$//g;
-            next if $line eq '';
-            next if $line =~ /^\s*[#;]/;   # skip commented lines starting with # or ;
-            $line =~ s/\s*[#;].*$//;       # strip inline comments (# or ;)
-            $line =~ s/^\s+|\s+$//g;
-            next if $line eq '';
-            push @entries, $line;
+        my ($content, $mtime) = read_feed_cache($path);
+        my $cached = parse_feed($content);
+        my $reason = "HTTP $response->{status} $response->{reason}";
+        if ($response->{status} == 200) {
+            my $fresh = defined($content) && $content eq $response->{content}
+                ? $cached : parse_feed($response->{content});
+            if ($fresh) {
+                my $state = $cached ? 'downloaded' : 'baseline';
+                my @counts = entry_counts($cached && $cached->{sets}, $fresh->{sets});
+                atomic_write($cache_dir, $path, sha256_hex($response->{content}), "\n", $response->{content});
+                push @entries, @{ $fresh->{entries} };
+                push @$feed_report, "$url [$state]", @counts;
+                $downloaded_feeds++;
+                logging("Downloaded blocklist from $url");
+                next;
+            }
+            $reason = 'no valid IP addresses or networks';
         }
-        logging("Downloaded blocklist from $url");
+
+        if ($cached) {
+            my $date = strftime('%Y-%m-%d %H:%M:%S UTC', gmtime($mtime));
+            if ($cache_max_age_hours > 0 && time() - $mtime >= $cache_max_age_hours * 3600) {
+                logging("Warning: $url ($reason); cached feed from $date expired (limit: ${cache_max_age_hours}h)");
+                push @$feed_report, "$url [expired]", "  No entries used. Last valid download: $date";
+                $expired_feeds++;
+                next;
+            }
+            logging("Warning: $url ($reason); using cached feed from $date");
+            push @entries, @{ $cached->{entries} };
+            push @$feed_report, "$url [cached]", entry_counts($cached->{sets}, $cached->{sets});
+            $cached_feeds++;
+        } else {
+            logging("Warning: $url ($reason); no usable cached feed, skipping");
+            $missing_feeds++;
+        }
     }
 
-    return @entries;
+    my $summary = "Feeds: downloaded=$downloaded_feeds cached=$cached_feeds";
+    $summary .= " expired=$expired_feeds" if $expired_feeds;
+    $summary .= " missing=$missing_feeds" if $missing_feeds;
+    logging($summary);
+    return (\@entries, $expired_feeds + $missing_feeds);
+}
+
+sub parse_feed {
+    my ($content) = @_;
+    return unless defined $content;
+    my @entries;
+    my %sets = (ipv4 => {}, ipv6 => {});
+    for my $line (split /\R/, $content) {
+        $line =~ s/\s*[#;].*$//;
+        $line =~ s/^\s+|\s+$//g;
+        next if $line eq '';
+        push @entries, $line;
+
+        # Key each published entry by its boundaries, independently of local policy.
+        my ($start, $end);
+        if (index($line, '/') >= 0) {
+            ($start, $end) = cidr_to_range($line);
+        } else {
+            $start = pack_ip($line);
+            $end = $start;
+        }
+        next unless defined $start;
+        my $family = length($start) == 4 ? 'ipv4' : 'ipv6';
+        $sets{$family}{$start . $end} = 1;
+    }
+    return unless keys %{ $sets{ipv4} } || keys %{ $sets{ipv6} };
+    return { entries => \@entries, sets => \%sets };
+}
+
+sub atomic_write {
+    my ($dir, $path, @parts) = @_;
+    make_path($dir, { mode => 0700 }) unless -d $dir;
+    my ($fh, $temp) = tempfile(DIR => $dir, UNLINK => 1);
+    print {$fh} @parts or die "Could not write $temp: $!";
+    close $fh or die "Could not close $temp: $!";
+    rename $temp, $path or die "Could not replace $path: $!";
+}
+
+sub read_feed_cache {
+    my ($path) = @_;
+    open my $fh, '<', $path or return;
+    my $checksum = <$fh>;
+    my $mtime = (stat $fh)[9];
+    local $/;
+    my $content = <$fh>;
+    close $fh or return;
+    return unless defined $mtime && defined $content && defined $checksum
+        && $checksum eq sha256_hex($content) . "\n";
+    return ($content, $mtime);
 }
 
 sub collect_blocklist_entries {
@@ -256,6 +450,7 @@ sub collect_blocklist_entries {
         }
     }
 
+    my %whitelisted_ips = map { pack_ip($_) => 1 } (@wl4_singles, @wl6_singles);
     my @wl4_cidr_structs = map { my ($s,$e)=cidr_to_range($_); { start => $s, end => $e } } @wl4_cidrs;
     my @wl6_cidr_structs = map { my ($s,$e)=cidr_to_range($_); { start => $s, end => $e } } @wl6_cidrs;
 
@@ -267,28 +462,27 @@ sub collect_blocklist_entries {
         $line =~ s/^\s+|\s+$//g;
         next if $line eq '';
 
-        # skip exact whitelist matches quickly
-        if (grep { $_ eq $line } @wl4_singles, @wl6_singles) {
-            $stats{skipped}++;
+        # Compare address bytes so equivalent IPv6 spellings match.
+        my $packed = pack_ip($line);
+        if (defined $packed && exists $whitelisted_ips{$packed}) {
+            $skipped++;
             next;
         }
 
         if (is_ipv4($line)) {
-            my $packed = pack_ip($line);
             if (ip_in_any_ranges($packed, @wl4_cidr_structs)) {
-                $stats{skipped}++;
+                $skipped++;
                 next;
             }
             push @raw4, $line;
         } elsif (is_ipv6($line)) {
-            my $packed = pack_ip($line);
             if (ip_in_any_ranges($packed, @wl6_cidr_structs)) {
-                $stats{skipped}++;
+                $skipped++;
                 next;
             }
             push @raw6, $line;
         } else {
-            $stats{skipped}++;
+            $skipped++;
         }
     }
 
@@ -297,10 +491,6 @@ sub collect_blocklist_entries {
     # block whitelist single IPs.
     my @ipv4 = normalize_entries(\@raw4, \@wl4_singles, \@wl4_cidrs, 4);
     my @ipv6 = normalize_entries(\@raw6, \@wl6_singles, \@wl6_cidrs, 6);
-
-    $stats{added_ipv4} = scalar @ipv4;
-    $stats{added_ipv6} = scalar @ipv6;
-    $stats{added} = $stats{added_ipv4} + $stats{added_ipv6};
 
     return (\@ipv4, \@ipv6);
 }
@@ -418,6 +608,7 @@ sub cidr_to_range {
     my $p = pack_ip($ip);
     return unless defined $p;
     my $len = length $p;    # 4 or 16
+    return if $prefix > $len * 8;
 
     # build mask bytes
     my @mask;
@@ -584,6 +775,7 @@ sub is_ipv4 {
     my ($value) = @_;
     return 0 unless defined $value && length $value;
     if ($value =~ m{^([^/]+)/(\d+)$}) {
+        return 0 if $2 > 32;
         $value = $1;
     }
     return defined inet_pton(AF_INET, $value);
@@ -593,6 +785,7 @@ sub is_ipv6 {
     my ($value) = @_;
     return 0 unless defined $value && length $value;
     if ($value =~ m{^([^/]+)/(\d+)$}) {
+        return 0 if $2 > 128;
         $value = $1;
     }
     return defined inet_pton(AF_INET6, $value);
@@ -602,17 +795,18 @@ sub render_set {
     my ($name, $type, $entries) = @_;
     my $rules = "\tset $name {\n"
         . "\t\ttype $type\n"
-        . "\t\tflags interval\n"
-        . "\t\telements = {\n";
-
-    $rules .= join "", map { "\t\t\t$_,\n" } @$entries;
-    $rules .= "\t\t}\n\t}\n";
-    return $rules;
+        . "\t\tflags interval\n";
+    if (@$entries) {
+        $rules .= "\t\telements = {\n";
+        $rules .= join "", map { "\t\t\t$_,\n" } @$entries;
+        $rules .= "\t\t}\n";
+    }
+    return $rules . "\t}\n";
 }
 
 sub input_ruleset {
     my ($family, $set_name, $set_type, $field, $entries) = @_;
-    return "table $family $table {\n"
+    return "create table $family $table {\n"
         . render_set($set_name, $set_type, $entries)
         . "\tchain input {\n"
         . "\t\ttype filter hook input priority filter; policy accept;\n"
@@ -623,7 +817,7 @@ sub input_ruleset {
 
 sub bridge_or_nat_ruleset {
     my ($family, $prefix, $ipv4, $ipv6) = @_;
-    return "table $family $table {\n"
+    return "create table $family $table {\n"
         . render_set("ipv4", "ipv4_addr", $ipv4)
         . render_set("ipv6", "ipv6_addr", $ipv6)
         . "\tchain prerouting {\n"
@@ -634,87 +828,97 @@ sub bridge_or_nat_ruleset {
         . "}\n";
 }
 
-sub apply_blocklist {
-    my ($ipv4, $ipv6) = @_;
+sub blocklist_ruleset {
+    my ($ipv4, $ipv6, @old_families) = @_;
 
+    my $rules = managed_table_deletions(@old_families);
     if ($mode eq "input") {
-        if (@$ipv4) {
-            apply_ruleset(input_ruleset("ip", "ipv4", "ipv4_addr", "ip saddr", $ipv4));
-            logging("Added Blocklist for IPv4 to ruleset");
-        }
-        if (@$ipv6) {
-            apply_ruleset(input_ruleset("ip6", "ipv6", "ipv6_addr", "ip6 saddr", $ipv6));
-            logging("Added Blocklist for IPv6 to ruleset");
-        }
-        return;
+        $rules .= input_ruleset("ip", "ipv4", "ipv4_addr", "ip saddr", $ipv4) if @$ipv4;
+        $rules .= input_ruleset("ip6", "ipv6", "ipv6_addr", "ip6 saddr", $ipv6) if @$ipv6;
+    } else {
+        my $family = $mode eq "bridge" ? "bridge" : "inet";
+        my $prefix = $mode eq "bridge" ? "Blocklist Bridge Dropped: " : "Blocklist Prerouting Dropped: ";
+        $rules .= bridge_or_nat_ruleset($family, $prefix, $ipv4, $ipv6);
     }
 
-    return unless @$ipv4 || @$ipv6;
+    # nft validates and commits this whole batch, including removal of the old tables.
+    return $rules;
+}
 
-    my $family = $mode eq "bridge" ? "bridge" : "inet";
-    my $prefix = $mode eq "bridge"
-        ? "Blocklist Bridge Dropped: "
-        : "Blocklist Prerouting Dropped: ";
+sub managed_table_families {
+    open my $tables, '-|', $nft, 'list', 'tables' or die "Cannot run $nft: $!";
+    my @families;
+    while (my $line = <$tables>) {
+        push @families, $1 if $line =~ /^table (ip|ip6|inet|bridge) \Q$table\E$/;
+    }
+    close $tables or die "Could not list nftables tables (status $?)\n";
+    return @families;
+}
 
-    apply_ruleset(bridge_or_nat_ruleset($family, $prefix, $ipv4, $ipv6));
-    logging("Added Bridge or NAT Blocklist for IPv4/IPv6 to ruleset");
+sub managed_table_deletions {
+    return join '', map { "delete table $_ $table\n" } @_;
+}
+
+sub read_blocklist_sets {
+    my ($families) = @_;
+    my %sets = (ipv4 => {}, ipv6 => {});
+    my $json = JSON::PP->new->utf8->canonical;
+    my $ok = eval {
+        $families //= [managed_table_families()];
+        for my $family (@$families) {
+            open my $fh, '-|', $nft, '-j', '-n', 'list', 'table', $family, $table
+                or die "Cannot run $nft: $!";
+            my $output = do { local $/; <$fh> };
+            close $fh or die "Could not read $family $table (status $?)\n";
+            my $objects = $json->decode($output)->{nftables};
+            die "Invalid nftables output for $family $table\n" unless ref($objects) eq 'ARRAY';
+            for my $object (@$objects) {
+                my $set = $object->{set} or next;
+                my $entries = $sets{$set->{name}} or next;
+                for my $entry (@{ $set->{elem} // [] }) {
+                    # Compare the value only. Prefixes and ranges are JSON objects.
+                    $entry = $entry->{elem}{val} if ref($entry) eq 'HASH' && exists $entry->{elem};
+                    my $key = ref($entry) ? $json->encode($entry) : $entry;
+                    $entries->{$key} = 1;
+                }
+            }
+        }
+        1;
+    };
+    unless ($ok) {
+        chomp(my $reason = $@);
+        logging("Warning: blocklist counts unavailable: $reason");
+        return;
+    }
+    return \%sets;
 }
 
 sub apply_ruleset {
-    my ($ruleset) = @_;
-    my ($fh, $filename) = tempfile();
-    print {$fh} $ruleset;
-    close $fh or die "Could not close temp ruleset $filename: $!";
-    run_nft("-f", $filename);
-    unlink $filename or warn "Could not delete temp ruleset $filename: $!";
-}
+    my ($rules) = @_;
+    return unless length $rules;
 
-sub cleanup_all {
-    for my $family (qw(ip ip6 bridge inet)) {
-        next unless nft_table_exists($family);
-        run_nft("delete", "table", $family, $table);
-    }
-}
-
-sub nft_table_exists {
-    my ($family) = @_;
-    return run_command_quiet($nft, "list", "table", $family, $table);
-}
-
-sub run_nft {
-    my (@args) = @_;
-    system($nft, @args) == 0
-        or die "nft @args failed with exit code " . ($? >> 8) . "\n";
-}
-
-sub run_command_quiet {
-    my (@command) = @_;
-
-    my $pid = fork();
-    die "Could not fork for @command: $!" unless defined $pid;
-
-    if ($pid == 0) {
-        open STDOUT, '>', File::Spec->devnull
-            or die "Could not redirect STDOUT to null device: $!";
-        open STDERR, '>', File::Spec->devnull
-            or die "Could not redirect STDERR to null device: $!";
-        exec @command;
-        exit 127;
-    }
-
-    waitpid $pid, 0;
-    return $? == 0;
+    my ($fh, $filename) = tempfile(UNLINK => 1);
+    print {$fh} $rules or die "Could not write $filename: $!";
+    close $fh or die "Could not close $filename: $!";
+    my $status = system($nft, '-f', $filename);
+    die "Cannot execute $nft: $!" if $status == -1;
+    die "nft terminated by signal " . ($status & 127) . "\n" if $status & 127;
+    return "nft -f rejected the update (exit " . ($status >> 8) . ")" if $status;
+    return;
 }
 
 sub logging {
-    my ($message) = @_;
+    my ($message, $stream) = @_;
+    $stream //= \*STDOUT;
+    print {$stream} "$message\n";
+    return unless defined $log_file;
+
     my ($sec, $min, $hour, $mday, $mon) = localtime();
     my @months = qw(Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec);
     my $date_time = sprintf("%s  %02d %02d:%02d:%02d", $months[$mon], $mday, $hour, $min, $sec);
 
     open my $fh, '>>', $log_file or die "Can't open logfile $log_file: $!";
     print {$fh} "$date_time $message\n";
-    print "$message\n";
 }
 
 sub uniq {
