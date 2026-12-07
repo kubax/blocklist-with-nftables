@@ -40,9 +40,27 @@ the update, the script reports the outage and exits with status 1.
 The script combines the selected feeds with the current local blacklist and whitelist.
 If the resulting list is empty, the existing rules stay in effect except when an
 unavailable feed was excluded. In that case the blocklist can become empty, allowing
-stale entries to be withdrawn. A rejected nftables transaction preserves the existing rules.
+stale entries to be withdrawn.
 A successful refresh replaces the managed tables in a single nftables transaction, including
 when switching between input, NAT and bridge mode. Use `-c` to remove the managed tables.
+
+**If nftables rejects an update**, the script keeps the existing rules for 24 hours
+after the last successful `nft -f` using at least one downloaded or cached feed.
+Every run tries the normal update first. Once those 24 hours have elapsed, a
+rejection triggers a second transaction using only the local blacklist and whitelist.
+If nftables rejects the local rules too, the script tries to remove its own
+`blocklist` tables, including local blocks. Other firewall tables stay in place.
+When the first transaction was already local-only, it goes straight to this cleanup
+after a rejection and expiry of the grace period. A successful fallback or cleanup
+still exits with status 1. If cleanup also fails, the log warns that old rules may remain.
+
+The optional `state_dir` setting defaults to `/var/lib/blocklist`. Its
+`last-feed-apply` file contains the Unix timestamp of the last successful
+feed-backed nftables transaction. To display it on Debian, run
+`date -u -d "@$(cat /var/lib/blocklist/last-feed-apply)"`.
+On upgrade, if that time is unknown, the first rejection starts a full 24-hour
+grace period in `first-apply-failure`. Further failures, local-only updates and
+cleanup leave the clock alone. This delay is independent of `cache_max_age_hours`.
 
 The log counts downloads and cache fallbacks. It reports expired caches as `expired`
 and missing or invalid caches as `missing`. After each applied update, including
@@ -68,6 +86,7 @@ the counts only after the firewall update has been applied.
 Changes
 --------
 
+- `v1.2.11`: @pingou2712: After 24 hours without a successful feed-backed firewall update, fall back to local rules on rejection and clear the managed tables if those rules also fail.
 - `v1.2.10`: @pingou2712: Skip unavailable feeds while another feed has a valid download or cache. Apply only the local lists and report an error when all feeds are unusable.
 - `v1.2.9`: @pingou2712: Expire unavailable feeds' cached lists after 24 hours by default. Set `cache_max_age_hours` to change the limit or use `0` for unlimited reuse.
 - `v1.2.8`: @pingou2712: Update documentation.

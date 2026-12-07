@@ -33,6 +33,7 @@ cat > "$BLOCKLIST_CONFIG" <<EOF
 list_url=$first_url
 list_url=$second_url
 cache_dir=$tmp/feeds
+state_dir=$tmp/state
 cache_max_age_hours=0
 log_file=$tmp/blocklist.log
 white_list=$tmp/whitelist
@@ -392,6 +393,87 @@ echo '192.0.2.7' >"$tmp/first"
 echo '192.0.2.7' >"$tmp/whitelist"
 refresh
 expect_counts Global 0 0 5  0 0 0
+
+# Reject the first N writes in the kernel. Reads and later writes reach real nft.
+cat >"$tmp/reject-writes" <<'WRAPPER'
+#!/bin/sh
+set -eu
+if [ "$1" = -f ]; then
+    echo attempt >>"$ATTEMPTS"
+    if [ "$(wc -l <"$ATTEMPTS")" -le "$REJECT_WRITES" ]; then
+        echo 'delete chain inet unrelated missing_chain' >>"$2"
+    fi
+fi
+exec nft "$@"
+WRAPPER
+chmod +x "$tmp/reject-writes"
+export ATTEMPTS="$tmp/attempts"
+rejected_refresh() {
+    : >"$ATTEMPTS"
+    status=0
+    NFT="$tmp/reject-writes" REJECT_WRITES=$1 perl ./blocklist.pl >"$tmp/run.log" 2>&1 || status=$?
+    test "$status" -eq 1
+    test "$(wc -l <"$ATTEMPTS")" -eq "$2"
+    grep -Fq "$3" "$tmp/run.log" || { cat "$tmp/run.log" >&2; return 1; }
+    nft get element inet unrelated ipv4 '{ 203.0.113.1 }' >/dev/null
+}
+
+last="$tmp/state/last-feed-apply"
+first_failure="$tmp/state/first-apply-failure"
+echo '192.0.2.7' >"$tmp/first"
+printf '%s\n' 192.0.2.8 192.0.2.9 >"$tmp/blacklist"
+echo '192.0.2.9' >"$tmp/whitelist"
+refresh
+test "$(cat "$last")" -ge "$(date -d '1 minute ago' +%s)"
+has_element ip ipv4 192.0.2.7
+
+# An existing installation has no timestamp. Repeated rejections never restart its grace period.
+rm "$last"
+rejected_refresh 1 1 '24-hour grace period'
+test -s "$first_failure"
+date -d '23 hours ago' +%s >"$first_failure"
+anchor=$(cat "$first_failure")
+rejected_refresh 1 1 '24-hour grace period'
+test "$(cat "$first_failure")" = "$anchor"
+test ! -e "$last"
+has_element ip ipv4 192.0.2.7
+
+date -d '24 hours ago' +%s >"$first_failure"
+anchor=$(cat "$first_failure")
+rejected_refresh 1 2 'applied only the local blacklist and whitelist'
+expect_absent ip ipv4 192.0.2.7
+has_element ip ipv4 192.0.2.8
+expect_absent ip ipv4 192.0.2.9
+test "$(cat "$first_failure")" = "$anchor"
+test ! -e "$last"
+
+# Recovery from a cached feed also records a success and retires the migration marker.
+rm "$tmp/first"
+refresh
+grep -Fq "$first_url [cached]" "$tmp/run.log"
+has_element ip ipv4 192.0.2.7
+test ! -e "$first_failure"
+test "$(cat "$last")" -ge "$(date -d '1 minute ago' +%s)"
+
+date -d '24 hours ago' +%s >"$last"
+anchor=$(cat "$last")
+nft -s list ruleset >"$tmp/before"
+rejected_refresh 3 3 'previous blocklist rules may still be active'
+nft -s list ruleset >"$tmp/after"
+cmp "$tmp/before" "$tmp/after"
+rejected_refresh 2 3 'managed blocklist tables cleared, including local blocks'
+test "$(nft list tables)" = "table inet unrelated"
+test "$(cat "$last")" = "$anchor"
+
+# Without a usable feed, a successful local update stays in place even after 24 h.
+# If that same local update is rejected, the only retry needed is scoped cleanup.
+touch -d '49 hours ago' "$tmp/feeds/"*.list
+expect_feed_outage
+has_element ip ipv4 192.0.2.8
+test "$(cat "$last")" = "$anchor"
+rejected_refresh 1 2 'managed blocklist tables cleared, including local blocks'
+test "$(nft list tables)" = "table inet unrelated"
+test "$(cat "$last")" = "$anchor"
 
 refresh -c
 test "$(nft list tables)" = "table inet unrelated"

@@ -25,10 +25,12 @@ use Math::BigInt;
 my @list_url;
 my $cache_dir;
 my $cache_max_age_hours;
+my $state_dir;
+use constant APPLY_GRACE_SECONDS => 24 * 3600;
 my $log_file;
 my $white_list;
 my $black_list;
-my $version = '1.2.10';
+my $version = '1.2.11';
 
 ## binaries ##
 $ENV{PATH} = '/bin:/usr/bin:/usr/local/bin:/sbin:/usr/sbin:/usr/local/sbin';
@@ -61,7 +63,8 @@ sub init {
     die "Options --bridge and --nat are mutually exclusive\n" if $bridge && $nat;
 
     if ($cleanup) {
-        apply_ruleset(managed_table_deletions(managed_table_families()));
+        my $error = apply_ruleset(managed_table_deletions(managed_table_families()));
+        die "$error\n" if defined $error;
         exit 0;
     }
 
@@ -110,6 +113,7 @@ sub init {
     @list_url   = @{ $c{list_url} };
     $cache_dir  = $c{cache_dir} // '/var/lib/blocklist/feeds';
     $cache_max_age_hours = $c{cache_max_age_hours} // 24;
+    $state_dir = $c{state_dir} // '/var/lib/blocklist';
     $log_file   = $c{log_file};
     $white_list = $c{white_list};
     $black_list = $c{black_list};
@@ -210,15 +214,80 @@ sub refresh {
     logging("Replacing Blocklist Tables (skipped=$skipped)");
     my @old_families = managed_table_families();
     my $before = read_blocklist_sets(\@old_families);
-    apply_blocklist($ipv4, $ipv6, @old_families);
+    my $rules = blocklist_ruleset($ipv4, $ipv6, @old_families);
+    my $error = apply_ruleset($rules);
+    my $outage;
+    if (defined $error) {
+        $outage = recover_rejected_update($error, scalar @$blocklist, \@blacklist, \@whitelist);
+    } elsif (@$blocklist && length $rules) {
+        write_apply_time('last-feed-apply');
+        my $first_failure = File::Spec->catfile($state_dir, 'first-apply-failure');
+        unlink $first_failure or $!{ENOENT} or die "Could not remove $first_failure: $!";
+    }
+
     my $after = read_blocklist_sets();
 
     logging('Global');
     logging($_) for entry_counts($before, $after);
 
+    die "$outage\n" if defined $outage;
     # Report the outage after nftables has applied the local lists.
     die "Error: no usable feeds; applied only the local blacklist and whitelist\n"
         unless @$blocklist;
+}
+
+# Store Unix seconds in the file itself so copying or touching it cannot reset the clock.
+sub read_apply_time {
+    my ($name) = @_;
+    my $path = File::Spec->catfile($state_dir, $name);
+    my $fh;
+    unless (open $fh, '<', $path) {
+        return if $!{ENOENT};
+        die "Could not read $path: $!";
+    }
+    local $/;
+    local $! = 0;
+    my $stamp = <$fh>;
+    die "Could not read $path: $!" if $!;
+    close $fh or die "Could not close $path: $!";
+    return $1 if defined $stamp && $stamp =~ /\A([0-9]{1,12})\n?\z/ && $1 <= time();
+    logging("Warning: invalid timestamp in $path; treating its age as unknown");
+    return;
+}
+
+sub write_apply_time {
+    my ($name) = @_;
+    my $now = time();
+    atomic_write($state_dir, File::Spec->catfile($state_dir, $name), "$now\n");
+    return $now;
+}
+
+sub recover_rejected_update {
+    my ($error, $had_feed, $blacklist, $whitelist) = @_;
+    logging("Error: $error");
+    my $since = read_apply_time('last-feed-apply') // read_apply_time('first-apply-failure');
+    $since //= write_apply_time('first-apply-failure');
+    my $deadline = $since + APPLY_GRACE_SECONDS;
+    if (time() < $deadline) {
+        my $until = strftime('%Y-%m-%d %H:%M:%S UTC', gmtime($deadline));
+        die "Keeping the existing blocklist during the 24-hour grace period (until $until)\n";
+    }
+
+    # When all feeds were unusable, the rejected batch already contained only local rules.
+    if ($had_feed) {
+        logging("Retrying with only the local blacklist and whitelist");
+        my ($ipv4, $ipv6) = collect_blocklist_entries([], $blacklist, $whitelist);
+        my $local_error = apply_ruleset(blocklist_ruleset($ipv4, $ipv6, managed_table_families()));
+        return "Error: feed update rejected; applied only the local blacklist and whitelist"
+            unless defined $local_error;
+        logging("Error: $local_error");
+    }
+
+    logging("Local update rejected; removing only the managed blocklist tables");
+    my $cleanup_error = apply_ruleset(managed_table_deletions(managed_table_families()));
+    die "Error: cleanup failed; previous blocklist rules may still be active: $cleanup_error\n"
+        if defined $cleanup_error;
+    return "Error: managed blocklist tables cleared, including local blocks";
 }
 
 sub entry_counts {
@@ -279,7 +348,7 @@ sub download_blocklists {
             if ($fresh) {
                 my $state = $cached ? 'downloaded' : 'baseline';
                 my @counts = entry_counts($cached && $cached->{sets}, $fresh->{sets});
-                write_feed_cache($path, $response->{content});
+                atomic_write($cache_dir, $path, sha256_hex($response->{content}), "\n", $response->{content});
                 push @entries, @{ $fresh->{entries} };
                 push @$feed_report, "$url [$state]", @counts;
                 $downloaded_feeds++;
@@ -341,12 +410,11 @@ sub parse_feed {
     return { entries => \@entries, sets => \%sets };
 }
 
-sub write_feed_cache {
-    my ($path, $content) = @_;
-    make_path($cache_dir, { mode => 0700 }) unless -d $cache_dir;
-    # Rename on the same filesystem only after the whole download has been written.
-    my ($fh, $temp) = tempfile(DIR => $cache_dir, UNLINK => 1);
-    print {$fh} sha256_hex($content), "\n", $content or die "Could not write $temp: $!";
+sub atomic_write {
+    my ($dir, $path, @parts) = @_;
+    make_path($dir, { mode => 0700 }) unless -d $dir;
+    my ($fh, $temp) = tempfile(DIR => $dir, UNLINK => 1);
+    print {$fh} @parts or die "Could not write $temp: $!";
     close $fh or die "Could not close $temp: $!";
     rename $temp, $path or die "Could not replace $path: $!";
 }
@@ -758,7 +826,7 @@ sub bridge_or_nat_ruleset {
         . "}\n";
 }
 
-sub apply_blocklist {
+sub blocklist_ruleset {
     my ($ipv4, $ipv6, @old_families) = @_;
 
     my $rules = managed_table_deletions(@old_families);
@@ -772,7 +840,7 @@ sub apply_blocklist {
     }
 
     # nft validates and commits this whole batch, including removal of the old tables.
-    apply_ruleset($rules);
+    return $rules;
 }
 
 sub managed_table_families {
@@ -830,7 +898,11 @@ sub apply_ruleset {
     my ($fh, $filename) = tempfile(UNLINK => 1);
     print {$fh} $rules or die "Could not write $filename: $!";
     close $fh or die "Could not close $filename: $!";
-    system($nft, '-f', $filename) == 0 or die "Could not apply nftables ruleset (status $?)\n";
+    my $status = system($nft, '-f', $filename);
+    die "Cannot execute $nft: $!" if $status == -1;
+    die "nft terminated by signal " . ($status & 127) . "\n" if $status & 127;
+    return "nft -f rejected the update (exit " . ($status >> 8) . ")" if $status;
+    return;
 }
 
 sub logging {
