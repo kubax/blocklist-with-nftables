@@ -3,4 +3,4 @@ Description=Run blocklist script
 
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/perl /etc/blocklist/blocklist.pl -n
+ExecStart=/sbin/blocklist.pl -n
