@@ -217,14 +217,23 @@ refresh
 expect_absent ip6 ipv6 2001:db8::2
 grep -Eq '/replacement \(HTTP 404 [^)]*\); no usable cached feed' "$tmp/run.log"
 sed -i '/:8000\/replacement/d' "$BLOCKLIST_CONFIG"
+
+# Leave only the healthy feed's address blocked, then whitelist it too.
+cp "$tmp/blacklist" "$tmp/whitelist"
 refresh
 has_element ip ipv4 192.0.2.2
 expect_absent ip6 ipv6 2001:db8::2
-mv "$tmp/original.conf" "$BLOCKLIST_CONFIG"
+cat "$tmp/first" >>"$tmp/whitelist"
+refresh
+grep -Fxq 'Feeds: downloaded=1 cached=0' "$tmp/run.log"
+expect_counts Global 0 0 1  0 0 0
+test "$(nft list tables)" = "table inet unrelated"
 
-cat "$tmp/first" "$tmp/second" "$tmp/blacklist" >"$tmp/whitelist"
-expect_unchanged
+# Removing the exceptions restores both the feed and the local block.
 : >"$tmp/whitelist"
+refresh
+expect_counts Global 2 2 0  0 0 0
+mv "$tmp/original.conf" "$BLOCKLIST_CONFIG"
 
 # Force the kernel to reject the last command after it has seen a valid replacement.
 # With separate delete/load batches the old tables would already be gone.

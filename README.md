@@ -38,9 +38,7 @@ leave no addresses to block, the managed blocklist becomes empty. After applying
 the update, the script reports the outage and exits with status 1.
 
 The script combines the selected feeds with the current local blacklist and whitelist.
-If the resulting list is empty, the existing rules stay in effect except when an
-unavailable feed was excluded. In that case the blocklist can become empty, allowing
-stale entries to be withdrawn.
+
 A successful refresh replaces the managed tables in a single nftables transaction, including
 when switching between input, NAT and bridge mode. Use `-c` to remove the managed tables.
 
@@ -86,6 +84,7 @@ the counts only after the firewall update has been applied.
 Changes
 --------
 
+- `v1.2.13`: @pingou2712: Remove stale blocks when the whitelist excludes every entry.
 - `v1.2.12`: @pingou2712: Use the systemd journal by default and keep writing a separate log file when `log_file` is configured.
 - `v1.2.11`: @pingou2712: After 24 hours without a successful feed-backed firewall update, fall back to local rules on rejection and clear the managed tables if those rules also fail.
 - `v1.2.10`: @pingou2712: Skip unavailable feeds while another feed has a valid download or cache. Apply only the local lists and report an error when all feeds are unusable.

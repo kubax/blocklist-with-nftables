@@ -30,7 +30,7 @@ use constant APPLY_GRACE_SECONDS => 24 * 3600;
 my $log_file;
 my $white_list;
 my $black_list;
-my $version = '1.2.12';
+my $version = '1.2.13';
 
 ## binaries ##
 $ENV{PATH} = '/bin:/usr/bin:/usr/local/bin:/sbin:/usr/sbin:/usr/local/sbin';
@@ -208,8 +208,7 @@ sub refresh {
     logging("Adding IPs to Blocklist");
     my ($ipv4, $ipv6) = collect_blocklist_entries($blocklist, \@blacklist, \@whitelist);
 
-    unless (@$ipv4 || @$ipv6) {
-        die "Refusing to replace the blocklist with an empty ruleset\n" unless $skipped_feeds;
+    if ($skipped_feeds && !@$ipv4 && !@$ipv6) {
         logging("Warning: no entries remain after excluding unavailable feeds; clearing the managed blocklist");
     }
 
